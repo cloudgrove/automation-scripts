@@ -115,6 +115,7 @@ function awseda_graphql_resolver_dir() {
 }
 
 function awseda_graphql_changed() {
+  if [ -n "${AWS_EDA_GRAPHQL_ARTIFACT_DIR:-}" ]; then return 0; fi
   local configured_source
   local config_path
   local changed_path
@@ -221,41 +222,17 @@ function awseda_push_graphql_artifacts() {
     return 0
   fi
 
-  local resolver_dir
-  local resolver_code
-  local resolver_code_path
-  local resolver_file
-  local resolver_key
-  local schema_key
-  local schema_path
-
-  schema_path=$(awseda_graphql_schema_path)
-  schema_key=$(awseda_graphql_schema_key)
-  resolver_dir=$(awseda_graphql_resolver_dir)
-
-  if [ ! -f "${schema_path}" ]; then
-    echo "Missing packaged GraphQL schema: ${schema_path}" >&2
-    return 1
-  fi
-
-  echo " - Pushing GraphQL schema to s3://${AWS_EDA_GRAPHQL_ARTIFACT_BUCKET}/${schema_key}"
-  aws s3 cp "${schema_path}" "s3://${AWS_EDA_GRAPHQL_ARTIFACT_BUCKET}/${schema_key}" --only-show-errors
-
-  while IFS= read -r resolver_file; do
-    resolver_key=$(awseda_graphql_resolver_key "${resolver_file}")
-    echo " - Pushing resolver set to s3://${AWS_EDA_GRAPHQL_ARTIFACT_BUCKET}/${resolver_key}"
-    aws s3 cp "${resolver_file}" "s3://${AWS_EDA_GRAPHQL_ARTIFACT_BUCKET}/${resolver_key}" --only-show-errors
-    while IFS= read -r resolver_code; do
-      resolver_code_path="${PROJECT_DIR}/${resolver_code}"
-      if [ ! -f "${resolver_code_path}" ]; then
-        echo "Missing resolver code referenced by $(basename "${resolver_file}"): ${resolver_code_path}" >&2
-        return 1
-      fi
-      resolver_key=$(awseda_graphql_resolver_key "${resolver_code_path}")
-      echo " - Pushing resolver code to s3://${AWS_EDA_GRAPHQL_ARTIFACT_BUCKET}/${resolver_key}"
-      aws s3 cp "${resolver_code_path}" "s3://${AWS_EDA_GRAPHQL_ARTIFACT_BUCKET}/${resolver_key}" --only-show-errors
-    done < <(yq -o=json '.' "${resolver_file}" | jq -r '.[].code // empty' | sort -u)
-  done < <(find "${resolver_dir}" -type f \( -name '*.yml' -o -name '*.yaml' \) | sort)
+  local helper_dir
+  local config_file
+  local artifact_dir
+  helper_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  config_file=$(mktemp)
+  artifact_dir=$(mktemp -d)
+  awseda_query '.appsync.graphql' > "${config_file}"
+  PROJECT_DIR="${PROJECT_DIR}" ENV="${ENV}" node "${helper_dir}/appsync.js" "${config_file}" "$(awseda_graphql_schema_path)" --package "${artifact_dir}"
+  aws s3 cp "${artifact_dir}/" "s3://${AWS_EDA_GRAPHQL_ARTIFACT_BUCKET}/${AWS_EDA_GRAPHQL_ARTIFACT_PATH%/}/" --recursive --only-show-errors
+  rm -rf "${artifact_dir}"
+  rm -f "${config_file}"
 }
 
 function awseda_deploy_functions() {
@@ -319,83 +296,15 @@ function awseda_deploy_graphql() {
     return 0
   fi
 
-  local api_name
-  local graphql_api_id
+  local helper_dir
+  local config_file
   local schema_path
-  local configured_name
-  local resolver_code
-  local resolver_code_path
-  local resolver_data_source
-  local resolver_file
-  local resolver_json
-  local resolver_runtime_name
-  local resolver_runtime_version
-  local resolver_type
-  local resolver_field
-  local resolver_dir
-  local -a resolver_args
-
-  configured_name=$(awseda_query -r '.appsync.graphql.api.name')
-  api_name=$(awseda_render "${configured_name}")
-  graphql_api_id=$(aws appsync list-graphql-apis \
-    --query "graphqlApis[?name=='${api_name}'].apiId | [0]" \
-    --output text)
+  helper_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  config_file=$(mktemp)
   schema_path=$(awseda_graphql_schema_path)
-  resolver_dir=$(awseda_graphql_resolver_dir)
-
-  if [ -z "${graphql_api_id}" ] || [ "${graphql_api_id}" = "None" ]; then
-    echo "Unable to find AppSync GraphQL API ${api_name}" >&2
-    return 1
-  fi
-  if [ ! -f "${schema_path}" ]; then
-    echo "Missing packaged GraphQL schema: ${schema_path}" >&2
-    return 1
-  fi
-
-  echo " - Deploying schema to ${api_name}"
-  aws appsync start-schema-creation \
-    --api-id "${graphql_api_id}" \
-    --definition "fileb://${schema_path}" \
-    --output json >/dev/null
-  awseda_wait_for_schema "${graphql_api_id}"
-
-  while IFS= read -r resolver_file; do
-    while IFS= read -r resolver_json; do
-      resolver_type=$(jq -r '.type' <<< "${resolver_json}")
-      resolver_field=$(jq -r '.field' <<< "${resolver_json}")
-      resolver_data_source=$(jq -r '.data_source' <<< "${resolver_json}")
-      resolver_code=$(jq -r '.code // empty' <<< "${resolver_json}")
-      resolver_runtime_name=$(jq -r '.runtime.name // "APPSYNC_JS"' <<< "${resolver_json}")
-      resolver_runtime_version=$(jq -r '.runtime.version // "1.0.0"' <<< "${resolver_json}")
-      resolver_args=(
-        --api-id "${graphql_api_id}"
-        --type-name "${resolver_type}"
-        --field-name "${resolver_field}"
-        --data-source-name "${resolver_data_source}"
-        --kind UNIT
-      )
-      if [ -n "${resolver_code}" ]; then
-        resolver_code_path="${PROJECT_DIR}/${resolver_code}"
-        if [ ! -f "${resolver_code_path}" ]; then
-          echo "Missing resolver code for ${resolver_type}.${resolver_field}: ${resolver_code_path}" >&2
-          return 1
-        fi
-        resolver_args+=(
-          --runtime "name=${resolver_runtime_name},runtimeVersion=${resolver_runtime_version}"
-          --code "file://${resolver_code_path}"
-        )
-      fi
-      if aws appsync get-resolver \
-        --api-id "${graphql_api_id}" \
-        --type-name "${resolver_type}" \
-        --field-name "${resolver_field}" \
-        --output json >/dev/null 2>&1; then
-        echo " - Updating ${resolver_type}.${resolver_field}"
-        aws appsync update-resolver "${resolver_args[@]}" --output json >/dev/null
-      else
-        echo " - Creating ${resolver_type}.${resolver_field}"
-        aws appsync create-resolver "${resolver_args[@]}" --output json >/dev/null
-      fi
-    done < <(yq -o=json '.' "${resolver_file}" | jq -c '.[]')
-  done < <(find "$(awseda_graphql_resolver_dir)" -type f \( -name '*.yml' -o -name '*.yaml' \) | sort)
+  awseda_query '.appsync.graphql' > "${config_file}"
+  PROJECT_DIR="${PROJECT_DIR}" ENV="${ENV}" node "${helper_dir}/appsync.js" "${config_file}" "${schema_path}"
+  local result=$?
+  rm -f "${config_file}"
+  return "${result}"
 }
