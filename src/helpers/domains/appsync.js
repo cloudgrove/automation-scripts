@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
 
 class AppSyncDeployment {
   constructor({ root, config, environment, aws, bundle, dependencyRoot = root, expectedDefines = null }) {
@@ -15,6 +16,7 @@ class AppSyncDeployment {
     this.defines = {};
     this.expectedDefines = expectedDefines;
     this.codeCache = new Map();
+    this.publishedFunctions = new Set();
   }
 
   static command(program, args) {
@@ -90,6 +92,12 @@ export function response(ctx) {
     return prefix;
   }
 
+  domainFunctionName(entry) {
+    const signature = JSON.stringify([entry.data_source, this.operation(entry), 'APPSYNC_JS', '1.0.0']);
+    const hash = createHash('sha256').update(signature).digest('hex').slice(0, 24);
+    return `${this.config.function_name_prefix || 'cloudgrove_'}${entry.data_source}_${hash}`;
+  }
+
   validate(entries) {
     const keys = new Set();
     for (const entry of entries) {
@@ -113,9 +121,8 @@ export function response(ctx) {
       this.code(entry.code);
     }
     for (const entry of entries.filter(value => value.data_source && this.pipeline(value).length)) {
-      const name = `${this.config.function_name_prefix || 'cloudgrove_'}${entry.type}_${entry.field}`;
+      const name = this.domainFunctionName(entry);
       if (names.has(name)) throw new Error(`Duplicate AppSync function name: ${name}`);
-      names.add(name);
     }
   }
 
@@ -153,6 +160,7 @@ export function response(ctx) {
 
   upsertFunction(api, name, entry, code) {
     const existing = this.functions.get(name);
+    if (this.publishedFunctions.has(name)) return existing.functionId;
     const body = { apiId: api, name, dataSourceName: entry.data_source, code, runtime: { name: 'APPSYNC_JS', runtimeVersion: '1.0.0' } };
     if (existing) body.functionId = existing.functionId;
     const result = this.aws('appsync', existing ? 'update-function' : 'create-function', '--cli-input-json', JSON.stringify(body)).functionConfiguration;
@@ -160,6 +168,7 @@ export function response(ctx) {
     this.functions.set(name, result);
     const actual = this.aws('appsync', 'get-function', '--api-id', api, '--function-id', result.functionId).functionConfiguration;
     if (actual?.code !== code || actual.dataSourceName !== entry.data_source || actual.runtime?.runtimeVersion !== '1.0.0') throw new Error(`AppSync function verification failed: ${name}`);
+    this.publishedFunctions.add(name);
     return result.functionId;
   }
 
@@ -173,7 +182,7 @@ export function response(ctx) {
     if (functions.length) {
       const stages = functions.map(name => ids[name]);
       if (entry.data_source) {
-        const name = `${this.config.function_name_prefix || 'cloudgrove_'}${entry.type}_${entry.field}`;
+        const name = this.domainFunctionName(entry);
         stages.push(this.upsertFunction(api, name, entry, code));
       }
       body.pipelineConfig = { functions: stages };
@@ -193,7 +202,31 @@ export function response(ctx) {
       .map(type => JSON.parse(type.definition)).filter(type => ['Query', 'Mutation', 'Subscription'].includes(type.name));
   }
 
+  pruneFunctions(api) {
+    const prefix = this.config.function_name_prefix || 'cloudgrove_';
+    const stale = [...this.functions.values()].filter(fn => fn.name.startsWith(prefix) && !this.publishedFunctions.has(fn.name));
+    if (!stale.length) return 0;
+    const referenced = new Set();
+    const types = this.aws('appsync', 'list-types', '--api-id', api, '--format', 'JSON').types;
+    for (const type of types) {
+      if (!Array.isArray(JSON.parse(type.definition).fields)) continue;
+      const resolvers = this.aws('appsync', 'list-resolvers', '--api-id', api, '--type-name', type.name).resolvers;
+      for (const resolver of resolvers)
+        for (const id of resolver.pipelineConfig?.functions || []) referenced.add(id);
+    }
+    let removed = 0;
+    for (const fn of stale) {
+      if (referenced.has(fn.functionId)) continue;
+      this.aws('appsync', 'delete-function', '--api-id', api, '--function-id', fn.functionId);
+      this.functions.delete(fn.name);
+      removed++;
+    }
+    return removed;
+  }
+
   deploy(schema, entries = this.entries()) {
+    this.functions.clear();
+    this.publishedFunctions.clear();
     this.resolveDefines();
     this.verifyDefines();
     this.validate(entries);
@@ -254,7 +287,12 @@ export function response(ctx) {
     const ids = {};
     for (const [key, entry] of Object.entries(this.config.functions || {})) ids[key] = this.upsertFunction(api, entry.name, entry, this.code(entry.code));
     for (const entry of entries) this.resolver(api, entry, ids, existing);
-    return { api, resolvers: entries.length, functions: Object.keys(ids).length };
+    const removedFunctions = this.pruneFunctions(api);
+    const sharedFunctions = Object.keys(ids).length;
+    return {
+      api, resolvers: entries.length, functions: this.publishedFunctions.size,
+      sharedFunctions, domainFunctions: this.publishedFunctions.size - sharedFunctions, removedFunctions,
+    };
   }
 }
 

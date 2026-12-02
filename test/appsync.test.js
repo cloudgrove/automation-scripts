@@ -12,19 +12,24 @@ function fixture(config = {}) {
   const calls = [];
   const functions = new Map();
   const resolvers = new Map();
+  const types = [{ name: 'Query', fields: [{ name: 'fetch' }] }];
   const aws = (...args) => {
     calls.push(args);
     const operation = args[1];
     const value = name => args[args.indexOf(name) + 1];
     if (operation === 'list-graphql-apis') return { graphqlApis: [{ name: 'example-dev-api', apiId: 'api' }] };
     if (operation === 'list-data-sources') return { dataSources: [{ name: 'example', type: 'AWS_LAMBDA' }] };
-    if (operation === 'list-types') return { types: [{ definition: JSON.stringify({ name: 'Query', fields: [{ name: 'fetch' }] }) }] };
-    if (operation === 'list-resolvers') return { resolvers: [...resolvers.values()] };
+    if (operation === 'list-types') return { types: types.map(type => ({ definition: JSON.stringify(type), name: type.name })) };
+    if (operation === 'list-resolvers') return { resolvers: [...resolvers.values()].filter(resolver => resolver.typeName === value('--type-name')) };
     if (operation === 'list-functions') return { functions: [...functions.values()] };
     if (operation === 'get-api-cache') throw new Error('NotFoundException');
     if (operation === 'start-schema-creation') return {};
     if (operation === 'get-schema-creation-status') return { status: 'SUCCESS' };
     if (operation === 'get-function') return { functionConfiguration: functions.get(value('--function-id')) };
+    if (operation === 'delete-function') {
+      functions.delete(value('--function-id'));
+      return {};
+    }
     if (operation === 'get-resolver') return { resolver: resolvers.get(value('--type-name') + '.' + value('--field-name')) };
     if (['create-function', 'update-function'].includes(operation)) {
       const body = JSON.parse(value('--cli-input-json'));
@@ -40,7 +45,7 @@ function fixture(config = {}) {
     throw new Error('Unexpected AWS operation: ' + operation);
   };
   const deployment = new AppSyncDeployment({ root, environment: 'dev', config: { api: { name: 'example-${env}-api' }, ...config }, aws });
-  return { root, deployment, calls, functions, resolvers };
+  return { root, deployment, calls, functions, resolvers, types };
 }
 
 test('ordinary Lambda bindings deploy as UNIT resolvers through the standard application deployer', t => {
@@ -59,9 +64,10 @@ test('declared functions precede the original operation, verify read-back and up
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const entries = [{ type: 'Query', field: 'fetch', data_source: 'example', code: 'operation.mjs' }];
   deployment.deploy('schema.graphql', entries);
-  assert.deepEqual(resolvers.get('Query.fetch').pipelineConfig.functions, ['authorize', 'cloudgrove_Query_fetch']);
+  const name = deployment.domainFunctionName(entries[0]);
+  assert.deepEqual(resolvers.get('Query.fetch').pipelineConfig.functions, ['authorize', name]);
   const original = fs.readFileSync(path.join(root, 'operation.mjs'), 'utf8');
-  assert.equal(functions.get('cloudgrove_Query_fetch').code, original);
+  assert.equal(functions.get(name).code, original);
   deployment.deploy('schema.graphql', entries);
   assert.equal(calls.filter(call => call[1] === 'create-resolver').length, 1);
   assert.equal(calls.filter(call => call[1] === 'update-resolver').length, 1);
@@ -79,6 +85,71 @@ test('missing sources, unknown pipeline functions and excessive stages fail with
     assert.throws(() => deployment.deploy('schema.graphql', [entry]));
     assert.equal(calls.some(call => call[1] === 'start-schema-creation'), false);
   }
+});
+
+test('identical operations share one verified function across queries and mutations and report the full count', t => {
+  const { root, deployment, resolvers, calls } = fixture({
+    functions: { authorize: { name: 'authorize', code: 'operation.mjs', data_source: 'example' } },
+    resolver_defaults: { Query: { functions: ['authorize'] }, Mutation: { functions: ['authorize'] } },
+  });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const entries = [
+    { type: 'Query', field: 'fetch', data_source: 'example' },
+    { type: 'Mutation', field: 'save', data_source: 'example' },
+  ];
+  const result = deployment.deploy('schema.graphql', entries);
+  assert.deepEqual(result, { api: 'api', resolvers: 2, functions: 2, sharedFunctions: 1, domainFunctions: 1, removedFunctions: 0 });
+  assert.equal(calls.filter(call => call[1] === 'create-function').length, 2);
+  assert.deepEqual(resolvers.get('Query.fetch').pipelineConfig, resolvers.get('Mutation.save').pipelineConfig);
+  const name = deployment.domainFunctionName(entries[0]);
+  assert.match(name, /^cloudgrove_example_[a-f0-9]{24}$/);
+  assert.equal(deployment.domainFunctionName({ ...entries[0], field: 'renamed' }), name);
+  const replay = deployment.deploy('schema.graphql', entries);
+  assert.equal(replay.removedFunctions, 0);
+  assert.equal(calls.filter(call => call[1] === 'update-function').length, 2);
+});
+
+test('different executable code or data sources remain distinct and content changes get a new name', t => {
+  const { root, deployment } = fixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const entry = { data_source: 'example', code: 'operation.mjs' };
+  const name = deployment.domainFunctionName(entry);
+  fs.copyFileSync(path.join(root, 'operation.mjs'), path.join(root, 'copy.mjs'));
+  assert.equal(deployment.domainFunctionName({ ...entry, code: 'copy.mjs' }), name);
+  assert.notEqual(deployment.domainFunctionName({ ...entry, data_source: 'another' }), name);
+  fs.appendFileSync(path.join(root, 'operation.mjs'), '\nexport const changed = true;');
+  assert.notEqual(deployment.domainFunctionName(entry), name);
+});
+
+test('obsolete owned functions are removed only after rewiring; nested and unrelated references remain', t => {
+  const { root, deployment, functions, resolvers, calls, types } = fixture({
+    function_name_prefix: 'domain_',
+    functions: { authorize: { name: 'authorize', code: 'operation.mjs', data_source: 'example' } },
+    resolver_defaults: { Query: { functions: ['authorize'] } },
+  });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const name of ['domain_Query_fetch', 'domain_nested', 'unrelated']) functions.set(name, { name, functionId: name });
+  types.push({ name: 'Contact', fields: [{ name: 'details' }] });
+  resolvers.set('Query.fetch', { typeName: 'Query', fieldName: 'fetch', pipelineConfig: { functions: ['authorize', 'domain_Query_fetch'] } });
+  resolvers.set('Contact.details', { typeName: 'Contact', fieldName: 'details', pipelineConfig: { functions: ['domain_nested'] } });
+  const result = deployment.deploy('schema.graphql', [{ type: 'Query', field: 'fetch', data_source: 'example' }]);
+  assert.equal(result.removedFunctions, 1);
+  assert.equal(functions.has('domain_Query_fetch'), false);
+  assert.equal(functions.has('domain_nested'), true);
+  assert.equal(functions.has('unrelated'), true);
+  const deletion = calls.findIndex(call => call[1] === 'delete-function');
+  assert.ok(deletion > calls.findLastIndex(call => call[1] === 'get-resolver'));
+});
+
+test('failed resolver verification never removes old functions', t => {
+  const { root, deployment, functions, calls } = fixture({ function_name_prefix: 'domain_' });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  functions.set('domain_old', { name: 'domain_old', functionId: 'domain_old' });
+  const aws = deployment.aws;
+  deployment.aws = (...args) => args[1] === 'get-resolver' ? { resolver: {} } : aws(...args);
+  assert.throws(() => deployment.deploy('schema.graphql', [{ type: 'Query', field: 'fetch', data_source: 'example' }]), /verification failed/);
+  assert.equal(calls.some(call => call[1] === 'delete-function'), false);
+  assert.equal(functions.has('domain_old'), true);
 });
 
 test('failed read-back stops deployment rather than reporting a protected resolver', t => {
@@ -131,6 +202,7 @@ test('compiled artifacts retain exact code and public bindings for replay', t =>
   for (const entry of [...saved.resolvers, ...Object.values(saved.config.functions)])
     assert.equal(fs.readFileSync(path.join(directory, entry.code), 'utf8'), fs.readFileSync(path.join(root, 'operation.mjs'), 'utf8'));
   const replay = new AppSyncDeployment({ root: directory, dependencyRoot: root, config: saved.config, environment: 'dev', aws: deployment.aws });
+  assert.equal(replay.domainFunctionName(saved.resolvers[0]), deployment.domainFunctionName({ data_source: 'example', code: 'operation.mjs' }));
   assert.equal(replay.deploy('schema.graphql', saved.resolvers).resolvers, 1);
 });
 
