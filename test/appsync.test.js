@@ -59,6 +59,52 @@ test('ordinary Lambda bindings deploy as UNIT resolvers through the standard app
   assert.equal(calls.filter(call => call[1] === 'create-function').length, 0);
 });
 
+test('per-resolver middleware executes in order and remains specific to its operation', t => {
+  const { root, deployment, resolvers } = fixture({
+    functions: {
+      admission: { name: 'admission', code: 'operation.mjs', data_source: 'example' },
+      preflight: { name: 'preflight', code: 'operation.mjs', data_source: 'example' },
+    },
+  });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const entries = [
+    { type: 'Query', field: 'fetch', data_source: 'example', middleware: ['admission', 'preflight'] },
+    { type: 'Mutation', field: 'save', data_source: 'example', middleware: ['admission'] },
+    { type: 'Query', field: 'direct', data_source: 'example', middleware: [] },
+    { type: 'Query', field: 'empty', middleware: ['admission'] },
+  ];
+  deployment.deploy('schema.graphql', entries);
+  const operation = deployment.domainFunctionName(entries[0]);
+  assert.deepEqual(resolvers.get('Query.fetch').pipelineConfig.functions, ['admission', 'preflight', operation]);
+  assert.deepEqual(resolvers.get('Mutation.save').pipelineConfig.functions, ['admission', operation]);
+  assert.equal(resolvers.get('Query.direct').kind, 'UNIT');
+  assert.deepEqual(resolvers.get('Query.empty').pipelineConfig.functions, ['admission']);
+});
+
+test('explicit middleware replaces historical type defaults without changing legacy entry behavior', t => {
+  const { root, deployment } = fixture({
+    functions: { admission: { name: 'admission', code: 'operation.mjs', data_source: 'example' } },
+    resolver_defaults: { Query: { functions: ['admission'] } },
+  });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.deepEqual(deployment.pipeline({ type: 'Query', middleware: [] }), []);
+  assert.deepEqual(deployment.pipeline({ type: 'Query' }), ['admission']);
+  assert.deepEqual(deployment.pipeline({ type: 'Query', functions: [] }), []);
+});
+
+test('invalid, ambiguous and subscription middleware fail before schema publication', t => {
+  for (const entry of [
+    { middleware: null }, { middleware: 'admission' }, { middleware: ['unknown'] }, { middleware: [null] },
+    { middleware: Array(10).fill('admission') }, { middleware: [], functions: [] },
+    { type: 'Subscription', middleware: ['admission'] },
+  ]) {
+    const { root, deployment, calls } = fixture({ functions: { admission: { name: 'admission', code: 'operation.mjs', data_source: 'example' } } });
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    assert.throws(() => deployment.deploy('schema.graphql', [{ type: 'Query', field: 'fetch', data_source: 'example', ...entry }]));
+    assert.equal(calls.some(call => call[1] === 'start-schema-creation'), false);
+  }
+});
+
 test('nested deployment settings override flat compatibility settings, including false values', t => {
   const { root, deployment, resolvers, calls } = fixture({
     bundle: true, disable_caching: true, require_root_resolvers: true,
@@ -301,7 +347,6 @@ test('compiled artifacts retain exact code and public bindings for replay', t =>
   const { root, deployment } = fixture({
     deployment: { bundle: true, disable_caching: true },
     functions: { authorize: { name: 'authorize_${timestamp}', code: 'operation.mjs', data_source: 'example' } },
-    resolver_defaults: { Query: { functions: ['authorize'] } },
   });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   let bundled = 0;
@@ -310,11 +355,12 @@ test('compiled artifacts retain exact code and public bindings for replay', t =>
     return { outputFiles: [{ text: fs.readFileSync(options.entryPoints[0], 'utf8') }] };
   };
   const directory = path.join(root, 'artifact');
-  const entries = [{ type: 'Query', field: 'fetch', data_source: 'example', code: 'operation.mjs' }];
+  const entries = [{ type: 'Query', field: 'fetch', data_source: 'example', code: 'operation.mjs', middleware: ['authorize'] }];
   deployment.deploy('schema.graphql', entries);
   deployment.package(directory, 'schema.graphql', entries);
   const saved = JSON.parse(fs.readFileSync(path.join(directory, 'deployment.json'), 'utf8'));
   assert.equal(saved.environment, 'dev');
+  assert.deepEqual(saved.resolvers[0].middleware, ['authorize']);
   assert.ok(bundled > 0);
   assert.equal(Object.hasOwn(saved.config, 'bundle'), false);
   assert.deepEqual(saved.config.deployment, { bundle: false, disable_caching: true, require_root_resolvers: false });

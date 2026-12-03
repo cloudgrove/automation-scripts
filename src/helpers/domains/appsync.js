@@ -96,9 +96,13 @@ export function response(ctx) {
   }
 
   pipeline(entry) {
-    const prefix = entry.functions ?? this.config.resolver_defaults?.[entry.type]?.functions ?? [];
-    if (!Array.isArray(prefix) || prefix.length > 9) throw new Error(`Invalid pipeline functions: ${entry.type}.${entry.field}`);
-    for (const name of prefix) if (!Object.hasOwn(this.config.functions || {}, name)) throw new Error(`Unknown AppSync function: ${name}`);
+    if (Object.hasOwn(entry, 'middleware') && Object.hasOwn(entry, 'functions'))
+      throw new Error(`Use middleware or legacy functions, not both: ${entry.type}.${entry.field}`);
+    const prefix = Object.hasOwn(entry, 'middleware')
+      ? entry.middleware : entry.functions ?? this.config.resolver_defaults?.[entry.type]?.functions ?? [];
+    if (!Array.isArray(prefix) || prefix.length > 9) throw new Error(`Invalid resolver middleware: ${entry.type}.${entry.field}`);
+    for (const name of prefix)
+      if (typeof name !== 'string' || !Object.hasOwn(this.config.functions || {}, name)) throw new Error(`Unknown AppSync function: ${name}`);
     return prefix;
   }
 
