@@ -99,22 +99,23 @@ export function response(ctx) {
     return this.functionName(entry, this.operation(entry), 'domain');
   }
 
-  functionName(entry, code, role) {
-    const signature = JSON.stringify([role, entry.data_source, code, 'APPSYNC_JS', '1.0.0']);
+  functionName(entry, code, role, nameTemplate = null) {
+    const signature = JSON.stringify([role, entry.data_source, code, 'APPSYNC_JS', '1.0.0', nameTemplate]);
     if (this.functionNames.has(signature)) return this.functionNames.get(signature);
     const source = this.dataSources.get(entry.data_source);
     if (!source?.type) throw new Error(`Missing data source type: ${entry.data_source}`);
     const service = source.type.replace(/^(AWS|AMAZON)_/, '').toLowerCase();
     const resource = source.type === 'AMAZON_DYNAMODB' ? entry.data_source.replace(/_table(?=_legacy$|$)/, '') : entry.data_source;
-    const prefix = `${service}_${resource}_`;
+    const [prefix, suffix] = (nameTemplate || `${service}_${resource}_` + '${timestamp}').split('${timestamp}');
     const reusable = [...this.functions.values()].filter(fn =>
       fn.description === `cloudgrove:${role}` && fn.dataSourceName === entry.data_source && fn.code === code &&
       fn.runtime?.name === 'APPSYNC_JS' && fn.runtime?.runtimeVersion === '1.0.0' &&
-      fn.name.startsWith(prefix) && /^\d{14}$/.test(fn.name.slice(prefix.length)) && !this.allocatedNames.has(fn.name));
+      fn.name.startsWith(prefix) && fn.name.endsWith(suffix) &&
+      /^\d{14}$/.test(fn.name.slice(prefix.length, suffix ? -suffix.length : undefined)) && !this.allocatedNames.has(fn.name));
     let name = reusable.sort((a, b) => b.name.localeCompare(a.name))[0]?.name;
     let timestamp = this.clock().getTime();
     while (!name || this.allocatedNames.has(name)) {
-      const candidate = prefix + new Date(timestamp).toISOString().replace(/\D/g, '').slice(0, 14);
+      const candidate = prefix + new Date(timestamp).toISOString().replace(/\D/g, '').slice(0, 14) + suffix;
       timestamp += 1000;
       if (!this.functions.has(candidate) && !this.allocatedNames.has(candidate)) name = candidate;
     }
@@ -124,7 +125,11 @@ export function response(ctx) {
   }
 
   sharedFunctionName(key, entry) {
-    return entry.name || this.functionName(entry, this.code(entry.code), `shared:${key}`);
+    return this.usesGeneratedName(entry) ? this.functionName(entry, this.code(entry.code), `shared:${key}`, entry.name) : entry.name;
+  }
+
+  usesGeneratedName(entry) {
+    return entry.name === undefined || (typeof entry.name === 'string' && entry.name.includes('${timestamp}'));
   }
 
   validate(entries) {
@@ -143,11 +148,12 @@ export function response(ctx) {
     }
     const names = new Set();
     for (const [key, entry] of Object.entries(this.config.functions || {})) {
-      if (entry.name && names.has(entry.name)) throw new Error(`Duplicate AppSync function name: ${entry.name}`);
-      if (entry.name) names.add(entry.name);
+      if (!this.usesGeneratedName(entry) && names.has(entry.name)) throw new Error(`Duplicate AppSync function name: ${entry.name}`);
+      if (!this.usesGeneratedName(entry)) names.add(entry.name);
       if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(key)) throw new Error(`Invalid function key: ${key}`);
       if (!entry.data_source || !entry.code) throw new Error('Shared functions require data_source and code');
-      if (entry.name && !/^[_A-Za-z][_0-9A-Za-z]*$/.test(entry.name)) throw new Error(`Invalid AppSync function name: ${entry.name}`);
+      if (entry.name !== undefined && (typeof entry.name !== 'string' || !/^[_A-Za-z][_0-9A-Za-z]*$/.test(entry.name.replace('${timestamp}', '20000101000000'))))
+        throw new Error(`Invalid AppSync function name: ${entry.name}`);
       this.code(entry.code);
     }
   }
@@ -219,9 +225,12 @@ export function response(ctx) {
       body.dataSourceName = entry.data_source;
       body.code = code;
     }
-    this.aws('appsync', existing.has(`${entry.type}.${entry.field}`) ? 'update-resolver' : 'create-resolver', '--cli-input-json', JSON.stringify(body));
+    const keys = ['kind', 'code', 'dataSourceName', 'pipelineConfig', 'runtime'];
+    const previous = existing.get(`${entry.type}.${entry.field}`);
+    if (previous && keys.every(key => JSON.stringify(previous[key]) === JSON.stringify(body[key]))) return;
+    this.aws('appsync', previous ? 'update-resolver' : 'create-resolver', '--cli-input-json', JSON.stringify(body));
     const actual = this.aws('appsync', 'get-resolver', '--api-id', api, '--type-name', entry.type, '--field-name', entry.field).resolver;
-    for (const key of ['kind', 'code', 'dataSourceName', 'pipelineConfig'])
+    for (const key of keys)
       if (JSON.stringify(actual?.[key]) !== JSON.stringify(body[key])) throw new Error(`Resolver verification failed: ${entry.type}.${entry.field} (${key})`);
   }
 
@@ -258,7 +267,7 @@ export function response(ctx) {
     this.functions.clear();
     this.publishedFunctions.clear();
     this.functionNames.clear();
-    this.allocatedNames = new Set(Object.values(this.config.functions || {}).map(entry => entry.name).filter(Boolean));
+    this.allocatedNames = new Set(Object.values(this.config.functions || {}).filter(entry => !this.usesGeneratedName(entry)).map(entry => entry.name));
     this.resolveDefines();
     this.verifyDefines();
     this.validate(entries);
@@ -304,25 +313,25 @@ export function response(ctx) {
     }
     if (!ready) throw new Error('AppSync schema creation timed out');
     const roots = this.roots(api);
-    const existing = new Set();
+    const existing = new Map();
     for (const root of roots) {
       const declared = new Set(entries.filter(entry => entry.type === root.name).map(entry => entry.field));
       if (this.config.require_root_resolvers && root.fields.some(field => !declared.has(field.name)))
         throw new Error(`Every ${root.name} field requires an explicit resolver declaration`);
       for (const item of this.aws('appsync', 'list-resolvers', '--api-id', api, '--type-name', root.name).resolvers) {
         if (this.config.disable_caching && item.cachingConfig?.ttl) throw new Error('Application requires resolver caching to be disabled');
-        existing.add(`${item.typeName}.${item.fieldName}`);
+        existing.set(`${item.typeName}.${item.fieldName}`, item);
       }
     }
     for (const type of new Set(entries.map(entry => entry.type))) {
       if (roots.some(root => root.name === type)) continue;
       for (const item of this.aws('appsync', 'list-resolvers', '--api-id', api, '--type-name', type).resolvers)
-        existing.add(`${item.typeName}.${item.fieldName}`);
+        existing.set(`${item.typeName}.${item.fieldName}`, item);
     }
     const ids = {};
     for (const [key, entry] of Object.entries(this.config.functions || {})) {
       const name = this.sharedFunctionName(key, entry);
-      ids[key] = this.upsertFunction(api, name, entry, this.code(entry.code), entry.name ? entry.description : `cloudgrove:shared:${key}`);
+      ids[key] = this.upsertFunction(api, name, entry, this.code(entry.code), this.usesGeneratedName(entry) ? `cloudgrove:shared:${key}` : entry.description);
     }
     for (const entry of entries) this.resolver(api, entry, ids, existing);
     const removedFunctions = this.pruneFunctions(api);

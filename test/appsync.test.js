@@ -73,7 +73,7 @@ test('declared functions precede the original operation, verify read-back and up
   assert.equal(functions.get(name).code, original);
   deployment.deploy('schema.graphql', entries);
   assert.equal(calls.filter(call => call[1] === 'create-resolver').length, 1);
-  assert.equal(calls.filter(call => call[1] === 'update-resolver').length, 1);
+  assert.equal(calls.filter(call => call[1] === 'update-resolver').length, 0);
 });
 
 test('missing sources, unknown pipeline functions and excessive stages fail without publishing a schema', t => {
@@ -150,6 +150,30 @@ test('automatic shared and domain functions remain distinct on the same source i
   assert.deepEqual(resolvers.get('Query.fetch').pipelineConfig.functions, stages);
 });
 
+test('application-defined timestamp templates stay generic and retain names on unchanged deployment', t => {
+  const { root, deployment, resolvers, functions } = fixture({
+    functions: { admission: { name: 'authorize_${timestamp}_identity', code: 'operation.mjs', data_source: 'example' } },
+    resolver_defaults: { Query: { functions: ['admission'] } },
+  });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const entries = [{ type: 'Query', field: 'fetch', data_source: 'example' }];
+  deployment.deploy('schema.graphql', entries);
+  assert.equal(resolvers.get('Query.fetch').pipelineConfig.functions[0], 'authorize_20261010101010_identity');
+  assert.equal(functions.get('authorize_20261010101010_identity').description, 'cloudgrove:shared:admission');
+  deployment.clock = () => new Date('2030-01-01T00:00:00Z');
+  deployment.deploy('schema.graphql', entries);
+  assert.equal(resolvers.get('Query.fetch').pipelineConfig.functions[0], 'authorize_20261010101010_identity');
+});
+
+test('invalid literal and templated function names fail before schema publication', t => {
+  for (const name of ['bad-name', 'bad.name', '${timestamp}', 'bad_${timestamp}_${timestamp}', 'bad_${unknown}', 123, '']) {
+    const { root, deployment, calls } = fixture({ functions: { admission: { name, code: 'operation.mjs', data_source: 'example' } } });
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    assert.throws(() => deployment.deploy('schema.graphql', [{ type: 'Query', field: 'fetch', data_source: 'example' }]), /Invalid AppSync function name/);
+    assert.equal(calls.some(call => call[1] === 'start-schema-creation'), false);
+  }
+});
+
 test('changed code gets a new timestamp and only unreferenced owned versions are retired', t => {
   const { root, deployment, functions, resolvers } = fixture({
     functions: { authorize: { name: 'authorize', code: 'operation.mjs', data_source: 'example' } },
@@ -207,6 +231,19 @@ test('failed read-back stops deployment rather than reporting a protected resolv
   assert.throws(() => deployment.deploy('schema.graphql', [{ type: 'Query', field: 'fetch', data_source: 'example' }]), /verification failed/);
 });
 
+test('listed resolver drift is repaired while exactly matching bindings are left unchanged', t => {
+  const { root, deployment, resolvers, calls } = fixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const entries = [{ type: 'Query', field: 'fetch', data_source: 'example' }];
+  deployment.deploy('schema.graphql', entries);
+  deployment.deploy('schema.graphql', entries);
+  assert.equal(calls.filter(call => call[1] === 'update-resolver').length, 0);
+  resolvers.get('Query.fetch').runtime.runtimeVersion = 'stale';
+  deployment.deploy('schema.graphql', entries);
+  assert.equal(calls.filter(call => call[1] === 'update-resolver').length, 1);
+  assert.equal(resolvers.get('Query.fetch').runtime.runtimeVersion, '1.0.0');
+});
+
 test('only explicitly selected public environment bindings become JSON code definitions', t => {
   const { root, deployment } = fixture({ code_defines: { __CLIENT_IDS__: { lambda: { name: 'example-${env}-user', environment: ['WEB', 'MOBILE'] } } } });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -240,7 +277,7 @@ test('API caching fails before schema publication', t => {
 
 test('compiled artifacts retain exact code and public bindings for replay', t => {
   const { root, deployment } = fixture({
-    functions: { authorize: { name: 'authorize', code: 'operation.mjs', data_source: 'example' } },
+    functions: { authorize: { name: 'authorize_${timestamp}', code: 'operation.mjs', data_source: 'example' } },
     resolver_defaults: { Query: { functions: ['authorize'] } },
   });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -258,6 +295,7 @@ test('compiled artifacts retain exact code and public bindings for replay', t =>
     clock: () => new Date('2030-01-01T00:00:00Z'),
   });
   assert.equal(replay.deploy('schema.graphql', saved.resolvers).resolvers, 1);
+  assert.equal(replay.sharedFunctionName('authorize', saved.config.functions.authorize), deployment.sharedFunctionName('authorize', deployment.config.functions.authorize));
   assert.equal(replay.domainFunctionName(saved.resolvers[0]), deployment.domainFunctionName(entries[0]));
 });
 
