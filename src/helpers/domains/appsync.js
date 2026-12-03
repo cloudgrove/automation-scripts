@@ -119,11 +119,12 @@ export function response(ctx) {
     const resource = source.type === 'AMAZON_DYNAMODB' ? entry.data_source.replace(/_table(?=_legacy$|$)/, '') : entry.data_source;
     const [prefix, suffix] = (nameTemplate || `${service}_${resource}_` + '${timestamp}').split('${timestamp}');
     const reusable = [...this.functions.values()].filter(fn =>
-      fn.description === `cloudgrove:${role}` && fn.dataSourceName === entry.data_source && fn.code === code &&
+      [role === 'domain' ? 'cloudgrove:datasource' : 'cloudgrove:middleware', `cloudgrove:${role}`].includes(fn.description) &&
+      fn.dataSourceName === entry.data_source && fn.code === code &&
       fn.runtime?.name === 'APPSYNC_JS' && fn.runtime?.runtimeVersion === '1.0.0' &&
       fn.name.startsWith(prefix) && fn.name.endsWith(suffix) &&
       /^\d{14}$/.test(fn.name.slice(prefix.length, suffix ? -suffix.length : undefined)) && !this.allocatedNames.has(fn.name));
-    let name = reusable.sort((a, b) => b.name.localeCompare(a.name))[0]?.name;
+    let name = reusable.sort((a, b) => a.name.localeCompare(b.name))[0]?.name;
     let timestamp = this.clock().getTime();
     while (!name || this.allocatedNames.has(name)) {
       const candidate = prefix + new Date(timestamp).toISOString().replace(/\D/g, '').slice(0, 14) + suffix;
@@ -228,7 +229,7 @@ export function response(ctx) {
       const stages = functions.map(name => ids[name]);
       if (entry.data_source) {
         const name = this.domainFunctionName(entry);
-        stages.push(this.upsertFunction(api, name, entry, code, 'cloudgrove:domain'));
+        stages.push(this.upsertFunction(api, name, entry, code, 'cloudgrove:datasource'));
       }
       body.pipelineConfig = { functions: stages };
       body.code = `export function request(ctx) { return ${entry.data_source ? '{}' : 'null'}; }\nexport function response(ctx) { return ctx.prev.result; }`;
@@ -253,7 +254,7 @@ export function response(ctx) {
   pruneFunctions(api) {
     const prefix = this.config.function_name_prefix;
     const stale = [...this.functions.values()].filter(fn =>
-      (/^cloudgrove:(domain|shared:[A-Za-z][A-Za-z0-9_-]*)$/.test(fn.description || '') || (prefix && fn.name.startsWith(prefix))) &&
+      (/^cloudgrove:(datasource|middleware|domain|shared:[A-Za-z][A-Za-z0-9_-]*)$/.test(fn.description || '') || (prefix && fn.name.startsWith(prefix))) &&
       !this.publishedFunctions.has(fn.name));
     if (!stale.length) return 0;
     const referenced = new Set();
@@ -342,7 +343,7 @@ export function response(ctx) {
     const ids = {};
     for (const [key, entry] of Object.entries(this.config.functions || {})) {
       const name = this.sharedFunctionName(key, entry);
-      ids[key] = this.upsertFunction(api, name, entry, this.code(entry.code), this.usesGeneratedName(entry) ? `cloudgrove:shared:${key}` : entry.description);
+      ids[key] = this.upsertFunction(api, name, entry, this.code(entry.code), this.usesGeneratedName(entry) ? 'cloudgrove:middleware' : entry.description);
     }
     for (const entry of entries) this.resolver(api, entry, ids, existing);
     const removedFunctions = this.pruneFunctions(api);

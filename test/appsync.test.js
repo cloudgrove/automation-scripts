@@ -209,8 +209,8 @@ test('automatic shared and domain functions remain distinct on the same source i
   assert.equal(deployment.deploy('schema.graphql', entries).functions, 2);
   const stages = resolvers.get('Query.fetch').pipelineConfig.functions;
   assert.deepEqual(stages, ['lambda_example_20261010101010', 'lambda_example_20261010101011']);
-  assert.equal(functions.get(stages[0]).description, 'cloudgrove:shared:authorize');
-  assert.equal(functions.get(stages[1]).description, 'cloudgrove:domain');
+  assert.equal(functions.get(stages[0]).description, 'cloudgrove:middleware');
+  assert.equal(functions.get(stages[1]).description, 'cloudgrove:datasource');
   deployment.clock = () => new Date('2026-12-03T12:00:00Z');
   assert.equal(deployment.deploy('schema.graphql', entries).removedFunctions, 0);
   assert.deepEqual(resolvers.get('Query.fetch').pipelineConfig.functions, stages);
@@ -225,10 +225,68 @@ test('application-defined timestamp templates stay generic and retain names on u
   const entries = [{ type: 'Query', field: 'fetch', data_source: 'example' }];
   deployment.deploy('schema.graphql', entries);
   assert.equal(resolvers.get('Query.fetch').pipelineConfig.functions[0], 'authorize_20261010101010_identity');
-  assert.equal(functions.get('authorize_20261010101010_identity').description, 'cloudgrove:shared:admission');
+  assert.equal(functions.get('authorize_20261010101010_identity').description, 'cloudgrove:middleware');
   deployment.clock = () => new Date('2030-01-01T00:00:00Z');
   deployment.deploy('schema.graphql', entries);
   assert.equal(resolvers.get('Query.fetch').pipelineConfig.functions[0], 'authorize_20261010101010_identity');
+});
+
+test('legacy owned descriptions migrate in place without changing function IDs or resolver bindings', t => {
+  const { root, deployment, functions, resolvers, calls } = fixture({
+    functions: { admission: { name: 'authorize_${timestamp}', code: 'operation.mjs', data_source: 'example' } },
+  });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const entries = [{ type: 'Query', field: 'fetch', data_source: 'example', middleware: ['admission'] }];
+  deployment.deploy('schema.graphql', entries);
+  const stages = [...resolvers.get('Query.fetch').pipelineConfig.functions];
+  functions.get(stages[0]).description = 'cloudgrove:shared:admission';
+  functions.get(stages[1]).description = 'cloudgrove:domain';
+  deployment.clock = () => new Date('2030-01-01T00:00:00Z');
+  calls.length = 0;
+  assert.equal(deployment.deploy('schema.graphql', entries).removedFunctions, 0);
+  assert.deepEqual(resolvers.get('Query.fetch').pipelineConfig.functions, stages);
+  assert.equal(functions.get(stages[0]).description, 'cloudgrove:middleware');
+  assert.equal(functions.get(stages[1]).description, 'cloudgrove:datasource');
+  assert.equal(calls.some(call => ['create-function', 'delete-function', 'update-resolver'].includes(call[1])), false);
+});
+
+test('multiple generated middleware retain distinct bindings with a common role description', t => {
+  const { root, deployment, functions, resolvers } = fixture({
+    functions: {
+      admission: { code: 'operation.mjs', data_source: 'example' },
+      preflight: { code: 'operation.mjs', data_source: 'example' },
+    },
+  });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const entries = [{ type: 'Query', field: 'fetch', data_source: 'example', middleware: ['admission', 'preflight'] }];
+  assert.equal(deployment.deploy('schema.graphql', entries).functions, 3);
+  const stages = [...resolvers.get('Query.fetch').pipelineConfig.functions];
+  assert.equal(new Set(stages).size, 3);
+  assert.deepEqual(stages.map(id => functions.get(id).description), ['cloudgrove:middleware', 'cloudgrove:middleware', 'cloudgrove:datasource']);
+  deployment.clock = () => new Date('2030-01-01T00:00:00Z');
+  const result = deployment.deploy('schema.graphql', entries);
+  assert.equal(result.functions, 3);
+  assert.equal(result.removedFunctions, 0);
+  assert.deepEqual(resolvers.get('Query.fetch').pipelineConfig.functions, stages);
+});
+
+test('cleanup recognizes both description generations and preserves nested references and unmanaged functions', t => {
+  const { root, deployment, functions, resolvers, types } = fixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const [index, description] of ['cloudgrove:domain', 'cloudgrove:shared:admission', 'cloudgrove:datasource', 'cloudgrove:middleware'].entries()) {
+    functions.set(`stale_${index}`, { name: `stale_${index}`, functionId: `stale_${index}`, description });
+    functions.set(`referenced_${index}`, { name: `referenced_${index}`, functionId: `referenced_${index}`, description });
+  }
+  functions.set('unmanaged', { name: 'unmanaged', functionId: 'unmanaged' });
+  types.push({ name: 'Contact', fields: [{ name: 'details' }] });
+  resolvers.set('Contact.details', { typeName: 'Contact', fieldName: 'details', pipelineConfig: { functions: [0, 1, 2, 3].map(i => `referenced_${i}`) } });
+  const result = deployment.deploy('schema.graphql', [{ type: 'Query', field: 'fetch', data_source: 'example' }]);
+  assert.equal(result.removedFunctions, 4);
+  for (let i = 0; i < 4; i++) {
+    assert.equal(functions.has(`stale_${i}`), false);
+    assert.equal(functions.has(`referenced_${i}`), true);
+  }
+  assert.equal(functions.has('unmanaged'), true);
 });
 
 test('invalid literal and templated function names fail before schema publication', t => {
