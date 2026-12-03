@@ -45,6 +45,9 @@ function fixture(config = {}) {
     throw new Error('Unexpected AWS operation: ' + operation);
   };
   const deployment = new AppSyncDeployment({ root, environment: 'dev', config: { api: { name: 'example-${env}-api' }, ...config }, aws });
+  deployment.clock = () => new Date('2026-10-10T10:10:10Z');
+  deployment.dataSources.set('example', { name: 'example', type: 'AWS_LAMBDA' });
+  deployment.dataSources.set('another', { name: 'another', type: 'AWS_LAMBDA' });
   return { root, deployment, calls, functions, resolvers, types };
 }
 
@@ -102,7 +105,7 @@ test('identical operations share one verified function across queries and mutati
   assert.equal(calls.filter(call => call[1] === 'create-function').length, 2);
   assert.deepEqual(resolvers.get('Query.fetch').pipelineConfig, resolvers.get('Mutation.save').pipelineConfig);
   const name = deployment.domainFunctionName(entries[0]);
-  assert.match(name, /^cloudgrove_example_[a-f0-9]{24}$/);
+  assert.equal(name, 'lambda_example_20261010101010');
   assert.equal(deployment.domainFunctionName({ ...entries[0], field: 'renamed' }), name);
   const replay = deployment.deploy('schema.graphql', entries);
   assert.equal(replay.removedFunctions, 0);
@@ -119,6 +122,50 @@ test('different executable code or data sources remain distinct and content chan
   assert.notEqual(deployment.domainFunctionName({ ...entry, data_source: 'another' }), name);
   fs.appendFileSync(path.join(root, 'operation.mjs'), '\nexport const changed = true;');
   assert.notEqual(deployment.domainFunctionName(entry), name);
+});
+
+test('service/resource names use UTC timestamps and omit the DynamoDB table infix', t => {
+  const { root, deployment } = fixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  deployment.dataSources.set('contact_table_legacy', { type: 'AMAZON_DYNAMODB' });
+  deployment.clock = () => new Date('2026-10-10T12:10:10+02:00');
+  assert.equal(deployment.domainFunctionName({ data_source: 'contact_table_legacy' }), 'dynamodb_contact_legacy_20261010101010');
+  assert.equal(deployment.domainFunctionName({ data_source: 'example' }), 'lambda_example_20261010101010');
+});
+
+test('automatic shared and domain functions remain distinct on the same source in the same second', t => {
+  const { root, deployment, functions, resolvers } = fixture({
+    functions: { authorize: { code: 'operation.mjs', data_source: 'example' } },
+    resolver_defaults: { Query: { functions: ['authorize'] } },
+  });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const entries = [{ type: 'Query', field: 'fetch', data_source: 'example', code: 'operation.mjs' }];
+  assert.equal(deployment.deploy('schema.graphql', entries).functions, 2);
+  const stages = resolvers.get('Query.fetch').pipelineConfig.functions;
+  assert.deepEqual(stages, ['lambda_example_20261010101010', 'lambda_example_20261010101011']);
+  assert.equal(functions.get(stages[0]).description, 'cloudgrove:shared:authorize');
+  assert.equal(functions.get(stages[1]).description, 'cloudgrove:domain');
+  deployment.clock = () => new Date('2026-12-03T12:00:00Z');
+  assert.equal(deployment.deploy('schema.graphql', entries).removedFunctions, 0);
+  assert.deepEqual(resolvers.get('Query.fetch').pipelineConfig.functions, stages);
+});
+
+test('changed code gets a new timestamp and only unreferenced owned versions are retired', t => {
+  const { root, deployment, functions, resolvers } = fixture({
+    functions: { authorize: { name: 'authorize', code: 'operation.mjs', data_source: 'example' } },
+    resolver_defaults: { Query: { functions: ['authorize'] } },
+  });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const entries = [{ type: 'Query', field: 'fetch', data_source: 'example', code: 'operation.mjs' }];
+  deployment.deploy('schema.graphql', entries);
+  const old = resolvers.get('Query.fetch').pipelineConfig.functions[1];
+  functions.set('lambda_example_20200101000000', { name: 'lambda_example_20200101000000', functionId: 'unmanaged' });
+  fs.appendFileSync(path.join(root, 'operation.mjs'), '\nexport const changed = true;');
+  const result = deployment.deploy('schema.graphql', entries);
+  assert.equal(result.removedFunctions, 1);
+  assert.notEqual(resolvers.get('Query.fetch').pipelineConfig.functions[1], old);
+  assert.equal(functions.has(old), false);
+  assert.equal(functions.has('lambda_example_20200101000000'), true);
 });
 
 test('obsolete owned functions are removed only after rewiring; nested and unrelated references remain', t => {
@@ -192,18 +239,26 @@ test('API caching fails before schema publication', t => {
 });
 
 test('compiled artifacts retain exact code and public bindings for replay', t => {
-  const { root, deployment } = fixture({ functions: { authorize: { name: 'authorize', code: 'operation.mjs', data_source: 'example' } } });
+  const { root, deployment } = fixture({
+    functions: { authorize: { name: 'authorize', code: 'operation.mjs', data_source: 'example' } },
+    resolver_defaults: { Query: { functions: ['authorize'] } },
+  });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const directory = path.join(root, 'artifact');
-  deployment.package(directory, 'schema.graphql', [{ type: 'Query', field: 'fetch', data_source: 'example', code: 'operation.mjs' }]);
+  const entries = [{ type: 'Query', field: 'fetch', data_source: 'example', code: 'operation.mjs' }];
+  deployment.deploy('schema.graphql', entries);
+  deployment.package(directory, 'schema.graphql', entries);
   const saved = JSON.parse(fs.readFileSync(path.join(directory, 'deployment.json'), 'utf8'));
   assert.equal(saved.environment, 'dev');
   assert.equal(saved.config.bundle, false);
   for (const entry of [...saved.resolvers, ...Object.values(saved.config.functions)])
     assert.equal(fs.readFileSync(path.join(directory, entry.code), 'utf8'), fs.readFileSync(path.join(root, 'operation.mjs'), 'utf8'));
-  const replay = new AppSyncDeployment({ root: directory, dependencyRoot: root, config: saved.config, environment: 'dev', aws: deployment.aws });
-  assert.equal(replay.domainFunctionName(saved.resolvers[0]), deployment.domainFunctionName({ data_source: 'example', code: 'operation.mjs' }));
+  const replay = new AppSyncDeployment({
+    root: directory, dependencyRoot: root, config: saved.config, environment: 'dev', aws: deployment.aws,
+    clock: () => new Date('2030-01-01T00:00:00Z'),
+  });
   assert.equal(replay.deploy('schema.graphql', saved.resolvers).resolvers, 1);
+  assert.equal(replay.domainFunctionName(saved.resolvers[0]), deployment.domainFunctionName(entries[0]));
 });
 
 test('a stale first-party binding cannot silently bypass current admission during artifact replay', t => {

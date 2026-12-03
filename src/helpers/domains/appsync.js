@@ -2,10 +2,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { spawnSync } = require('node:child_process');
-const { createHash } = require('node:crypto');
 
 class AppSyncDeployment {
-  constructor({ root, config, environment, aws, bundle, dependencyRoot = root, expectedDefines = null }) {
+  constructor({ root, config, environment, aws, bundle, dependencyRoot = root, expectedDefines = null, clock = () => new Date() }) {
     this.root = root;
     this.dependencyRoot = dependencyRoot;
     this.config = config;
@@ -17,6 +16,10 @@ class AppSyncDeployment {
     this.expectedDefines = expectedDefines;
     this.codeCache = new Map();
     this.publishedFunctions = new Set();
+    this.dataSources = new Map();
+    this.functionNames = new Map();
+    this.allocatedNames = new Set();
+    this.clock = clock;
   }
 
   static command(program, args) {
@@ -93,9 +96,35 @@ export function response(ctx) {
   }
 
   domainFunctionName(entry) {
-    const signature = JSON.stringify([entry.data_source, this.operation(entry), 'APPSYNC_JS', '1.0.0']);
-    const hash = createHash('sha256').update(signature).digest('hex').slice(0, 24);
-    return `${this.config.function_name_prefix || 'cloudgrove_'}${entry.data_source}_${hash}`;
+    return this.functionName(entry, this.operation(entry), 'domain');
+  }
+
+  functionName(entry, code, role) {
+    const signature = JSON.stringify([role, entry.data_source, code, 'APPSYNC_JS', '1.0.0']);
+    if (this.functionNames.has(signature)) return this.functionNames.get(signature);
+    const source = this.dataSources.get(entry.data_source);
+    if (!source?.type) throw new Error(`Missing data source type: ${entry.data_source}`);
+    const service = source.type.replace(/^(AWS|AMAZON)_/, '').toLowerCase();
+    const resource = source.type === 'AMAZON_DYNAMODB' ? entry.data_source.replace(/_table(?=_legacy$|$)/, '') : entry.data_source;
+    const prefix = `${service}_${resource}_`;
+    const reusable = [...this.functions.values()].filter(fn =>
+      fn.description === `cloudgrove:${role}` && fn.dataSourceName === entry.data_source && fn.code === code &&
+      fn.runtime?.name === 'APPSYNC_JS' && fn.runtime?.runtimeVersion === '1.0.0' &&
+      fn.name.startsWith(prefix) && /^\d{14}$/.test(fn.name.slice(prefix.length)) && !this.allocatedNames.has(fn.name));
+    let name = reusable.sort((a, b) => b.name.localeCompare(a.name))[0]?.name;
+    let timestamp = this.clock().getTime();
+    while (!name || this.allocatedNames.has(name)) {
+      const candidate = prefix + new Date(timestamp).toISOString().replace(/\D/g, '').slice(0, 14);
+      timestamp += 1000;
+      if (!this.functions.has(candidate) && !this.allocatedNames.has(candidate)) name = candidate;
+    }
+    this.allocatedNames.add(name);
+    this.functionNames.set(signature, name);
+    return name;
+  }
+
+  sharedFunctionName(key, entry) {
+    return entry.name || this.functionName(entry, this.code(entry.code), `shared:${key}`);
   }
 
   validate(entries) {
@@ -114,15 +143,12 @@ export function response(ctx) {
     }
     const names = new Set();
     for (const [key, entry] of Object.entries(this.config.functions || {})) {
-      if (names.has(entry.name)) throw new Error(`Duplicate AppSync function name: ${entry.name}`);
-      names.add(entry.name);
+      if (entry.name && names.has(entry.name)) throw new Error(`Duplicate AppSync function name: ${entry.name}`);
+      if (entry.name) names.add(entry.name);
       if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(key)) throw new Error(`Invalid function key: ${key}`);
-      if (!entry.name || !entry.data_source || !entry.code) throw new Error('Named functions require name, data_source and code');
+      if (!entry.data_source || !entry.code) throw new Error('Shared functions require data_source and code');
+      if (entry.name && !/^[_A-Za-z][_0-9A-Za-z]*$/.test(entry.name)) throw new Error(`Invalid AppSync function name: ${entry.name}`);
       this.code(entry.code);
-    }
-    for (const entry of entries.filter(value => value.data_source && this.pipeline(value).length)) {
-      const name = this.domainFunctionName(entry);
-      if (names.has(name)) throw new Error(`Duplicate AppSync function name: ${name}`);
     }
   }
 
@@ -158,16 +184,18 @@ export function response(ctx) {
     return { resolvers: resolvers.length };
   }
 
-  upsertFunction(api, name, entry, code) {
+  upsertFunction(api, name, entry, code, description = entry.description) {
     const existing = this.functions.get(name);
     if (this.publishedFunctions.has(name)) return existing.functionId;
     const body = { apiId: api, name, dataSourceName: entry.data_source, code, runtime: { name: 'APPSYNC_JS', runtimeVersion: '1.0.0' } };
+    if (description !== undefined) body.description = description;
     if (existing) body.functionId = existing.functionId;
     const result = this.aws('appsync', existing ? 'update-function' : 'create-function', '--cli-input-json', JSON.stringify(body)).functionConfiguration;
     if (!result?.functionId) throw new Error(`Missing AppSync function ID: ${name}`);
     this.functions.set(name, result);
     const actual = this.aws('appsync', 'get-function', '--api-id', api, '--function-id', result.functionId).functionConfiguration;
     if (actual?.code !== code || actual.dataSourceName !== entry.data_source || actual.runtime?.runtimeVersion !== '1.0.0') throw new Error(`AppSync function verification failed: ${name}`);
+    if (description !== undefined && actual.description !== description) throw new Error(`AppSync function ownership verification failed: ${name}`);
     this.publishedFunctions.add(name);
     return result.functionId;
   }
@@ -183,7 +211,7 @@ export function response(ctx) {
       const stages = functions.map(name => ids[name]);
       if (entry.data_source) {
         const name = this.domainFunctionName(entry);
-        stages.push(this.upsertFunction(api, name, entry, code));
+        stages.push(this.upsertFunction(api, name, entry, code, 'cloudgrove:domain'));
       }
       body.pipelineConfig = { functions: stages };
       body.code = `export function request(ctx) { return ${entry.data_source ? '{}' : 'null'}; }\nexport function response(ctx) { return ctx.prev.result; }`;
@@ -203,8 +231,10 @@ export function response(ctx) {
   }
 
   pruneFunctions(api) {
-    const prefix = this.config.function_name_prefix || 'cloudgrove_';
-    const stale = [...this.functions.values()].filter(fn => fn.name.startsWith(prefix) && !this.publishedFunctions.has(fn.name));
+    const prefix = this.config.function_name_prefix;
+    const stale = [...this.functions.values()].filter(fn =>
+      (/^cloudgrove:(domain|shared:[A-Za-z][A-Za-z0-9_-]*)$/.test(fn.description || '') || (prefix && fn.name.startsWith(prefix))) &&
+      !this.publishedFunctions.has(fn.name));
     if (!stale.length) return 0;
     const referenced = new Set();
     const types = this.aws('appsync', 'list-types', '--api-id', api, '--format', 'JSON').types;
@@ -227,6 +257,8 @@ export function response(ctx) {
   deploy(schema, entries = this.entries()) {
     this.functions.clear();
     this.publishedFunctions.clear();
+    this.functionNames.clear();
+    this.allocatedNames = new Set(Object.values(this.config.functions || {}).map(entry => entry.name).filter(Boolean));
     this.resolveDefines();
     this.verifyDefines();
     this.validate(entries);
@@ -238,6 +270,7 @@ export function response(ctx) {
       throw new Error('Application API authentication mode does not match its declaration');
     const api = apis[0].apiId;
     const sources = new Map(this.aws('appsync', 'list-data-sources', '--api-id', api).dataSources.map(source => [source.name, source]));
+    this.dataSources = sources;
     for (const entry of [...entries, ...Object.values(this.config.functions || {})])
       if (entry.data_source && !sources.has(entry.data_source)) throw new Error(`Missing infrastructure-owned data source: ${entry.data_source}`);
     for (const entry of Object.values(this.config.functions || {})) {
@@ -246,6 +279,9 @@ export function response(ctx) {
       if (sources.get(entry.data_source)?.lambdaConfig?.lambdaFunctionArn !== expected.FunctionArn)
         throw new Error(`Data source does not target its declared Lambda: ${entry.data_source}`);
     }
+    for (const fn of this.aws('appsync', 'list-functions', '--api-id', api).functions) this.functions.set(fn.name, fn);
+    for (const [key, entry] of Object.entries(this.config.functions || {})) this.sharedFunctionName(key, entry);
+    for (const entry of entries.filter(value => value.data_source && this.pipeline(value).length)) this.domainFunctionName(entry);
     if (this.config.disable_caching) {
       try {
         const cache = this.aws('appsync', 'get-api-cache', '--api-id', api);
@@ -283,9 +319,11 @@ export function response(ctx) {
       for (const item of this.aws('appsync', 'list-resolvers', '--api-id', api, '--type-name', type).resolvers)
         existing.add(`${item.typeName}.${item.fieldName}`);
     }
-    for (const fn of this.aws('appsync', 'list-functions', '--api-id', api).functions) this.functions.set(fn.name, fn);
     const ids = {};
-    for (const [key, entry] of Object.entries(this.config.functions || {})) ids[key] = this.upsertFunction(api, entry.name, entry, this.code(entry.code));
+    for (const [key, entry] of Object.entries(this.config.functions || {})) {
+      const name = this.sharedFunctionName(key, entry);
+      ids[key] = this.upsertFunction(api, name, entry, this.code(entry.code), entry.name ? entry.description : `cloudgrove:shared:${key}`);
+    }
     for (const entry of entries) this.resolver(api, entry, ids, existing);
     const removedFunctions = this.pruneFunctions(api);
     const sharedFunctions = Object.keys(ids).length;
