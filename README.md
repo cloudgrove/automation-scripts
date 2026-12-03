@@ -101,17 +101,9 @@ Deployment settings belong under `appsync.graphql.deployment`. They apply to bot
 
 Function entries require `data_source` and `code`; omit `name` to use automatic service/resource/timestamp naming, or set it explicitly when a fixed physical name is required. A project may instead supply one `${timestamp}` placeholder in its `name`, for example `name: authorization_${timestamp}`. CloudGrove expands that placeholder generically and preserves an existing matching name on unchanged deployments and artifact replay. Project-specific prefixes and purpose labels belong in the application manifest, never in this automation library. Resolver entries keep their existing `type`, `field`, `data_source` and optional `code` properties. Up to nine prefix functions may precede the data operation. Unit resolvers remain supported. Subscription admission stays in subscription request code so response-side enhanced filters retain their ownership; subscription pipeline prefixes are rejected. The tool imposes no application-specific authorization logic. `before` extensions are not supported.
 
-With `deployment.bundle: true`, the application's root `src/package.json` must provide `esbuild` and `graphql`. Relative imports are bundled as ES modules; `@aws-appsync/*` utilities stay external. `code_defines` may provide explicit JSON constants as `{ value: ... }` or a public Lambda configuration binding:
+With `deployment.bundle: true`, the application's root `src/package.json` must provide `esbuild` and `graphql`. Relative imports are bundled as ES modules; `@aws-appsync/*` utilities stay external. Put public runtime configuration in native AppSync API environment variables through the infrastructure provisioner and access it as `ctx.env.<VARIABLE_NAME>` in resolver/function code. Application deployment does not need to inspect another Lambda's configuration or substitute resource IDs into compiled source. Configure required API variables before publishing application code that reads them. Never store credentials, secrets or tokens in public configuration.
 
-```yaml
-code_defines:
-  __PUBLIC_CLIENT_IDS__:
-    lambda:
-      name: example-${env}-identity
-      environment: [WEB_CLIENT_ID, MOBILE_CLIENT_ID]
-```
-
-Only the named attributes become the JSON array used by esbuild. Missing values fail deployment. Use this exclusively for public configuration: never select credentials, secrets or authorization tokens. Changed external configuration requires explicit GraphQL republishing (`AWS_EDA_COMPONENTS=graphql`).
+Historical manifests and compiled artifacts using `code_defines` remain supported for replay compatibility, including their explicit public-binding verification. New deployments should use native API environment variables for runtime configuration.
 
 Automatically named functions follow `<aws-service>_<resource>_<timestamp>`, such as `lambda_contact_20261010101010` and `dynamodb_contact_legacy_20261010101010`. The resource is the logical data-source name; DynamoDB names omit a trailing `_table` infix before `_legacy` or the end of the name. Timestamps are UTC deployment versions in `YYYYMMDDHHmmss` format. New versions sharing a resource within the same second receive successive available timestamp values. Shared functions and domain functions have separate roles, so a checkpoint and domain dispatcher using the same Lambda remain distinct. A `lambda_` prefix identifies the data source; the function itself executes in AppSync.
 
