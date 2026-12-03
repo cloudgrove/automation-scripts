@@ -82,9 +82,10 @@ Applications may declare reusable functions and default pipeline prefixes. Each 
 ```yaml
 appsync:
   graphql:
-    bundle: true
-    require_root_resolvers: true
-    disable_caching: true
+    deployment:
+      bundle: true
+      require_root_resolvers: true
+      disable_caching: true
     functions:
       admission:
         data_source: identity
@@ -96,9 +97,11 @@ appsync:
         functions: [admission]
 ```
 
+Deployment settings belong under `appsync.graphql.deployment`. They apply to both unit and pipeline resolvers and do not require AppSync functions. Older manifests with flat `bundle`, `disable_caching` and `require_root_resolvers` settings remain supported; each explicitly supplied nested value takes precedence, including `false`. Compiled artifacts store the normalized nested settings and disable bundling for replay because their code is already bundled.
+
 Function entries require `data_source` and `code`; omit `name` to use automatic service/resource/timestamp naming, or set it explicitly when a fixed physical name is required. A project may instead supply one `${timestamp}` placeholder in its `name`, for example `name: authorization_${timestamp}`. CloudGrove expands that placeholder generically and preserves an existing matching name on unchanged deployments and artifact replay. Project-specific prefixes and purpose labels belong in the application manifest, never in this automation library. Resolver entries keep their existing `type`, `field`, `data_source` and optional `code` properties. Up to nine prefix functions may precede the data operation. Unit resolvers remain supported. Subscription admission stays in subscription request code so response-side enhanced filters retain their ownership; subscription pipeline prefixes are rejected. The tool imposes no application-specific authorization logic. `before` extensions are not supported.
 
-With `bundle: true`, the application's root `src/package.json` must provide `esbuild` and `graphql`. Relative imports are bundled as ES modules; `@aws-appsync/*` utilities stay external. `code_defines` may provide explicit JSON constants as `{ value: ... }` or a public Lambda configuration binding:
+With `deployment.bundle: true`, the application's root `src/package.json` must provide `esbuild` and `graphql`. Relative imports are bundled as ES modules; `@aws-appsync/*` utilities stay external. `code_defines` may provide explicit JSON constants as `{ value: ... }` or a public Lambda configuration binding:
 
 ```yaml
 code_defines:
@@ -112,7 +115,7 @@ Only the named attributes become the JSON array used by esbuild. Missing values 
 
 Automatically named functions follow `<aws-service>_<resource>_<timestamp>`, such as `lambda_contact_20261010101010` and `dynamodb_contact_legacy_20261010101010`. The resource is the logical data-source name; DynamoDB names omit a trailing `_table` infix before `_legacy` or the end of the name. Timestamps are UTC deployment versions in `YYYYMMDDHHmmss` format. New versions sharing a resource within the same second receive successive available timestamp values. Shared functions and domain functions have separate roles, so a checkpoint and domain dispatcher using the same Lambda remain distinct. A `lambda_` prefix identifies the data source; the function itself executes in AppSync.
 
-`require_root_resolvers` validates schema coverage before publication and again against the installed schema, including subscriptions. `disable_caching` rejects API and resolver caching before publication. The deployer reads back every function's code, runtime and data source and every resolver's code, runtime, data source or exact ordered pipeline. Resolver bindings already matching the authoritative AWS listing are retained without another write; changed bindings are published and read back individually. A mismatch fails the release. The optional `api.authentication_type` asserts the expected default authentication mode.
+`deployment.require_root_resolvers` validates schema coverage before publication and again against the installed schema, including subscriptions. `deployment.disable_caching` rejects API and resolver caching before publication. The deployer reads back every function's code, runtime and data source and every resolver's code, runtime, data source or exact ordered pipeline. Resolver bindings already matching the authoritative AWS listing are retained without another write; changed bindings are published and read back individually. A mismatch fails the release. The optional `api.authentication_type` asserts the expected default authentication mode.
 
 Generated data-operation functions are reused whenever their data source, executable code and runtime are identical, including across queries and mutations. CloudGrove records ownership and role in the function description: `cloudgrove:domain` or `cloudgrove:shared:<manifest-key>`. An existing owned function with matching role, code, source and runtime retains its name and timestamp, including on compiled-artifact replay. Changed code creates a new timestamped function before resolver switching. GraphQL field identity remains available in the execution context, so generic Lambda dispatch keeps using the requested field. Explicitly named shared functions retain their configured names.
 

@@ -59,6 +59,26 @@ test('ordinary Lambda bindings deploy as UNIT resolvers through the standard app
   assert.equal(calls.filter(call => call[1] === 'create-function').length, 0);
 });
 
+test('nested deployment settings override flat compatibility settings, including false values', t => {
+  const { root, deployment, resolvers, calls } = fixture({
+    bundle: true, disable_caching: true, require_root_resolvers: true,
+    deployment: { bundle: false, disable_caching: false, require_root_resolvers: false },
+  });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.deepEqual(deployment.config.deployment, { bundle: false, disable_caching: false, require_root_resolvers: false });
+  for (const key of ['bundle', 'disable_caching', 'require_root_resolvers']) assert.equal(Object.hasOwn(deployment.config, key), false);
+  deployment.bundle = () => { throw new Error('Bundling must remain disabled'); };
+  deployment.deploy('schema.graphql', [{ type: 'Query', field: 'fetch', data_source: 'example', code: 'operation.mjs' }]);
+  assert.equal(resolvers.get('Query.fetch').kind, 'UNIT');
+  assert.equal(calls.some(call => ['get-api-cache', 'create-function'].includes(call[1])), false);
+});
+
+test('older flat deployment settings normalize while unspecified nested values inherit them', t => {
+  const { root, deployment } = fixture({ bundle: true, disable_caching: true, require_root_resolvers: true, deployment: { bundle: false } });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.deepEqual(deployment.config.deployment, { bundle: false, disable_caching: true, require_root_resolvers: true });
+});
+
 test('declared functions precede the original operation, verify read-back and update idempotently', t => {
   const { root, deployment, resolvers, functions, calls } = fixture({
     functions: { authorize: { name: 'authorize', code: 'operation.mjs', data_source: 'example' } },
@@ -266,33 +286,43 @@ test('declared checkpoint-only resolvers preserve previously implicit null-resul
   assert.match(resolvers.get('Query.fetch').code, /request\(ctx\) \{ return null; \}/);
 });
 
-test('API caching fails before schema publication', t => {
-  const { root, deployment, calls } = fixture({ disable_caching: true });
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const aws = deployment.aws;
-  deployment.aws = (...args) => args[1] === 'get-api-cache' ? { apiCache: { ttl: 60 } } : aws(...args);
-  assert.throws(() => deployment.deploy('schema.graphql', [{ type: 'Query', field: 'fetch', data_source: 'example' }]), /caching/);
-  assert.equal(calls.some(call => call[1] === 'start-schema-creation'), false);
+test('flat and nested caching enforcement fail before schema publication', t => {
+  for (const config of [{ disable_caching: true }, { deployment: { disable_caching: true } }]) {
+    const { root, deployment, calls } = fixture(config);
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const aws = deployment.aws;
+    deployment.aws = (...args) => args[1] === 'get-api-cache' ? { apiCache: { ttl: 60 } } : aws(...args);
+    assert.throws(() => deployment.deploy('schema.graphql', [{ type: 'Query', field: 'fetch', data_source: 'example' }]), /caching/);
+    assert.equal(calls.some(call => call[1] === 'start-schema-creation'), false);
+  }
 });
 
 test('compiled artifacts retain exact code and public bindings for replay', t => {
   const { root, deployment } = fixture({
+    deployment: { bundle: true, disable_caching: true },
     functions: { authorize: { name: 'authorize_${timestamp}', code: 'operation.mjs', data_source: 'example' } },
     resolver_defaults: { Query: { functions: ['authorize'] } },
   });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let bundled = 0;
+  deployment.bundle = options => {
+    bundled++;
+    return { outputFiles: [{ text: fs.readFileSync(options.entryPoints[0], 'utf8') }] };
+  };
   const directory = path.join(root, 'artifact');
   const entries = [{ type: 'Query', field: 'fetch', data_source: 'example', code: 'operation.mjs' }];
   deployment.deploy('schema.graphql', entries);
   deployment.package(directory, 'schema.graphql', entries);
   const saved = JSON.parse(fs.readFileSync(path.join(directory, 'deployment.json'), 'utf8'));
   assert.equal(saved.environment, 'dev');
-  assert.equal(saved.config.bundle, false);
+  assert.ok(bundled > 0);
+  assert.equal(Object.hasOwn(saved.config, 'bundle'), false);
+  assert.deepEqual(saved.config.deployment, { bundle: false, disable_caching: true, require_root_resolvers: false });
   for (const entry of [...saved.resolvers, ...Object.values(saved.config.functions)])
     assert.equal(fs.readFileSync(path.join(directory, entry.code), 'utf8'), fs.readFileSync(path.join(root, 'operation.mjs'), 'utf8'));
   const replay = new AppSyncDeployment({
     root: directory, dependencyRoot: root, config: saved.config, environment: 'dev', aws: deployment.aws,
-    clock: () => new Date('2030-01-01T00:00:00Z'),
+    clock: () => new Date('2030-01-01T00:00:00Z'), bundle: () => { throw new Error('Compiled artifacts must not be bundled again'); },
   });
   assert.equal(replay.deploy('schema.graphql', saved.resolvers).resolvers, 1);
   assert.equal(replay.sharedFunctionName('authorize', saved.config.functions.authorize), deployment.sharedFunctionName('authorize', deployment.config.functions.authorize));

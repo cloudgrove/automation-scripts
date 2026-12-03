@@ -7,7 +7,14 @@ class AppSyncDeployment {
   constructor({ root, config, environment, aws, bundle, dependencyRoot = root, expectedDefines = null, clock = () => new Date() }) {
     this.root = root;
     this.dependencyRoot = dependencyRoot;
-    this.config = config;
+    const { bundle: bundleCode, disable_caching: disableCaching, require_root_resolvers: requireRootResolvers, ...settings } = config;
+    this.config = {
+      ...settings,
+      deployment: {
+        bundle: bundleCode ?? false, disable_caching: disableCaching ?? false,
+        require_root_resolvers: requireRootResolvers ?? false, ...settings.deployment,
+      },
+    };
     this.environment = environment;
     this.aws = aws || ((...args) => AppSyncDeployment.command('aws', [...args, '--output', 'json']));
     this.bundle = bundle || (options => createRequire(path.join(dependencyRoot, 'src/package.json'))('esbuild').buildSync(options));
@@ -60,7 +67,7 @@ class AppSyncDeployment {
   }
 
   code(filename) {
-    if (!this.config.bundle) return fs.readFileSync(this.file(filename), 'utf8');
+    if (!this.config.deployment.bundle) return fs.readFileSync(this.file(filename), 'utf8');
     if (this.codeCache.has(filename)) return this.codeCache.get(filename);
     const result = this.bundle({
       entryPoints: [this.file(filename)], bundle: true, write: false, format: 'esm', platform: 'neutral',
@@ -159,7 +166,7 @@ export function response(ctx) {
   }
 
   validateSchema(schema, entries) {
-    if (!this.config.require_root_resolvers) return;
+    if (!this.config.deployment.require_root_resolvers) return;
     const graphql = createRequire(path.join(this.dependencyRoot, 'src/package.json'))('graphql');
     const ast = graphql.parse(fs.readFileSync(this.file(schema), 'utf8'));
     for (const type of ['Query', 'Mutation', 'Subscription']) {
@@ -184,7 +191,7 @@ export function response(ctx) {
     for (const [name, entry] of Object.entries(config.functions || {})) entry.code = write(`function-${name}`, this.code(entry.code));
     const resolvers = entries.map(entry => entry.data_source
       ? { ...entry, code: write(`resolver-${entry.type}-${entry.field}`, this.operation(entry)) } : { ...entry });
-    config.bundle = false;
+    config.deployment.bundle = false;
     fs.writeFileSync(path.join(directory, 'deployment.json'), JSON.stringify({ environment: this.environment, code_defines: this.defines, config, resolvers }, null, 2));
     fs.copyFileSync(this.file(schema), path.join(directory, 'schema.graphql'));
     return { resolvers: resolvers.length };
@@ -291,13 +298,13 @@ export function response(ctx) {
     for (const fn of this.aws('appsync', 'list-functions', '--api-id', api).functions) this.functions.set(fn.name, fn);
     for (const [key, entry] of Object.entries(this.config.functions || {})) this.sharedFunctionName(key, entry);
     for (const entry of entries.filter(value => value.data_source && this.pipeline(value).length)) this.domainFunctionName(entry);
-    if (this.config.disable_caching) {
+    if (this.config.deployment.disable_caching) {
       try {
         const cache = this.aws('appsync', 'get-api-cache', '--api-id', api);
         if (cache.apiCache) throw new Error('Application requires API caching to be disabled');
       } catch (error) { if (!String(error.message).includes('NotFoundException')) throw error; }
     }
-    if (this.config.disable_caching) {
+    if (this.config.deployment.disable_caching) {
       for (const root of this.roots(api)) {
         const resolvers = this.aws('appsync', 'list-resolvers', '--api-id', api, '--type-name', root.name).resolvers;
         if (resolvers.some(resolver => resolver.cachingConfig?.ttl)) throw new Error('Application requires resolver caching to be disabled');
@@ -316,10 +323,10 @@ export function response(ctx) {
     const existing = new Map();
     for (const root of roots) {
       const declared = new Set(entries.filter(entry => entry.type === root.name).map(entry => entry.field));
-      if (this.config.require_root_resolvers && root.fields.some(field => !declared.has(field.name)))
+      if (this.config.deployment.require_root_resolvers && root.fields.some(field => !declared.has(field.name)))
         throw new Error(`Every ${root.name} field requires an explicit resolver declaration`);
       for (const item of this.aws('appsync', 'list-resolvers', '--api-id', api, '--type-name', root.name).resolvers) {
-        if (this.config.disable_caching && item.cachingConfig?.ttl) throw new Error('Application requires resolver caching to be disabled');
+        if (this.config.deployment.disable_caching && item.cachingConfig?.ttl) throw new Error('Application requires resolver caching to be disabled');
         existing.set(`${item.typeName}.${item.fieldName}`, item);
       }
     }
