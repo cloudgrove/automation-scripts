@@ -9,3 +9,4 @@ source "${SCRIPT_DIR}/../../../helpers/domains/awseda.sh"
 load_project_variables
 awseda_push_function_artifacts
 awseda_push_graphql_artifacts
+awseda_push_workflows

@@ -308,3 +308,73 @@ function awseda_deploy_graphql() {
   rm -f "${config_file}"
   return "${result}"
 }
+
+# Workflow templates are application artifacts. SSM supplies infrastructure bindings at deploy time.
+function awseda_workflows_changed() {
+  if [ -n "${AWS_EDA_WORKFLOW_ARTIFACT_DIR:-}" ]; then return 0; fi
+  if ! awseda_query -e '.stepfunctions.workflows | length > 0' >/dev/null; then return 1; fi
+  if [ -n "${AWS_EDA_COMPONENTS:-}" ]; then
+    case ",${AWS_EDA_COMPONENTS}," in
+      *,all,*|*,stepfunctions,*|*,workflows,*) return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
+  local changed_path source_path
+  while IFS= read -r changed_path; do
+    if [ "${changed_path}" = "${AWS_EDA_CONFIG_FILE#${PROJECT_DIR}/}" ]; then return 0; fi
+    while IFS= read -r source_path; do
+      if [ "${changed_path}" = "${source_path}" ]; then return 0; fi
+    done < <(awseda_query -r '.stepfunctions.workflows[].source')
+  done <<< "${AWS_EDA_CHANGED_FILES}"
+  return 1
+}
+
+function awseda_package_workflows() (
+  awseda_load_manifest
+  if ! awseda_workflows_changed; then echo ' - Skipping unchanged workflows'; return 0; fi
+  local helper_dir config_file
+  helper_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  config_file=$(mktemp)
+  trap 'rm -f "${config_file}"' EXIT
+  awseda_query '.stepfunctions' > "${config_file}"
+  PROJECT_DIR="${PROJECT_DIR}" node "${helper_dir}/stepfunctions.js" package "${config_file}" "${PROJECT_DIR}/src/dist/stepfunctions/deployment.json"
+)
+
+function awseda_workflow_artifact_location() {
+  local bucket prefix
+  bucket=$(awseda_render "$(awseda_query -r '.stepfunctions.artifact.bucket // empty')")
+  prefix=$(awseda_render "$(awseda_query -r '.stepfunctions.artifact.path // empty')")
+  if [ -z "${bucket}" ] || [ -z "${prefix}" ]; then
+    echo 'stepfunctions.artifact.bucket and path are required' >&2
+    return 1
+  fi
+  echo "s3://${bucket}/${prefix%/}/deployment.json"
+}
+
+function awseda_push_workflows() (
+  awseda_load_config
+  if ! awseda_workflows_changed; then echo ' - Skipping unchanged workflows'; return 0; fi
+  local destination helper_dir artifact
+  destination=$(awseda_workflow_artifact_location)
+  helper_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  artifact=$(mktemp)
+  trap 'rm -f "${artifact}"' EXIT
+  ENV="${ENV}" node "${helper_dir}/stepfunctions.js" bind "${PROJECT_DIR}/src/dist/stepfunctions/deployment.json" "${artifact}"
+  aws s3 cp "${artifact}" "${destination}" --only-show-errors
+)
+
+function awseda_deploy_workflows() (
+  awseda_load_config
+  if ! awseda_workflows_changed; then echo ' - Skipping unchanged workflows'; return 0; fi
+  local helper_dir artifact_dir source
+  helper_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  artifact_dir=$(mktemp -d)
+  trap 'rm -rf "${artifact_dir}"' EXIT
+  if [ -n "${AWS_EDA_WORKFLOW_ARTIFACT_DIR:-}" ]; then
+    source="${AWS_EDA_WORKFLOW_ARTIFACT_DIR}/deployment.json"
+  else
+    source="${artifact_dir}/deployment.json"
+    aws s3 cp "$(awseda_workflow_artifact_location)" "${source}" --only-show-errors
+  fi
+  ENV="${ENV}" node "${helper_dir}/stepfunctions.js" deploy "${source}"
+)

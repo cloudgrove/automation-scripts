@@ -135,3 +135,40 @@ Only after all declared resolvers pass read-back does the deployer inspect resol
 `push` now archives `schema.graphql`, `deployment.json` and individually named compiled `code/` bundles under the versioned GraphQL artifact prefix. The deployment JSON contains resolved application bindings and resolver declarations, allowing replay without the original source import tree. Download the full prefix and set `AWS_EDA_GRAPHQL_ARTIFACT_DIR` to replay it through the standard deploy command; the artifact's environment must match `ENV`. Keep the owning application's compatible Lambda/infrastructure revision and authorization/rollback prerequisites. Do not publish an unguarded artifact while live clients still depend on its checkpoint.
 
 Run local deployment tooling tests with `node --test test/*.test.js`; the same checks run through `make test` and CircleCI.
+
+# Application-owned Step Functions definitions
+
+Declare workflows alongside Lambda and AppSync in `.cloudgrove/deployment-manifest.yml`:
+
+```yaml
+stepfunctions:
+  artifact:
+    bucket: example.${env}.artifacts
+    path: example-backend/${version}/stepfunctions
+  workflows:
+    prospecting:
+      source: src/main/workflows/prospecting/prospecting.asl.json
+      deployment_parameter: /example/${env}/workflows/prospecting/deployment
+```
+
+ASL sources must be valid JSON. Use string placeholders such as `"${function_arn}"` and `"${task_subnet_ids}"`; an exact placeholder is replaced with the binding's JSON value, preserving arrays and booleans. Embedded placeholders accept strings only. Missing bindings fail deployment; Step Functions JSONPath and intrinsic expressions are preserved.
+
+An infrastructure provisioner creates the state machine, execution role, logging, alarms, and a public SSM String parameter with this shape:
+
+```json
+{
+  "state_machine_arn": "arn:aws:states:us-east-1:123456789012:stateMachine:example-dev-prospecting",
+  "substitutions": {
+    "function_arn": "arn:aws:lambda:us-east-1:123456789012:function:example-dev-prospecting",
+    "task_subnet_ids": ["subnet-123", "subnet-456"]
+  }
+}
+```
+
+Terraform should bootstrap new state machines with a failing `ApplicationNotDeployed` state and `ignore_changes = [definition]`. Existing definitions remain installed during the ownership handoff. Infrastructure must be applied before the first application workflow deployment and whenever deployment coordinates change. The SSM document must contain no secrets. Retain execution-role permissions for every task the application definition invokes.
+
+`package` writes environment-neutral templates to `src/dist/stepfunctions/deployment.json` without AWS access. `push` binds the artifact to `ENV` and uploads it to the revision-specific S3 prefix. `deploy` downloads that artifact after deploying Lambda and GraphQL prerequisites, resolves current SSM bindings, validates every selected definition with `aws stepfunctions validate-state-machine-definition`, and updates definitions with `aws stepfunctions update-state-machine`. It preserves roles/logging, skips semantically identical definitions, and verifies updates by read-back with bounded retries. Multiple workflows are prevalidated together, but AWS updates are not transactional; a later failure may leave earlier updates installed. Existing executions continue with their original definition.
+
+Workflow source or manifest changes select workflow deployment. Set `AWS_EDA_COMPONENTS=workflows` (or `stepfunctions`/`all`) to force it after infrastructure-only changes. Workflow selection currently deploys the manifest's complete workflow set. To replay an archived artifact, download `deployment.json` to a directory and set `AWS_EDA_WORKFLOW_ARTIFACT_DIR` for the standard deploy command; its environment must match `ENV`. Replay resolves current infrastructure bindings, so retain compatible Lambda/runtime versions. Removing a manifest entry does not delete its state machine.
+
+Deployment credentials need artifact-bucket read/write, `ssm:GetParameter` for declared deployment parameters, `states:DescribeStateMachine` and `states:UpdateStateMachine` for target machines, and `states:ValidateStateMachineDefinition` (resource `*`). AWS CLI must support that validation command. The existing Lambda/AppSync deployment permissions remain required by their respective stages.

@@ -121,3 +121,5 @@ if awseda_graphql_changed; then
 else
   echo " - Skipping unchanged GraphQL API"
 fi
+
+awseda_package_workflows
