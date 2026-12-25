@@ -110,7 +110,7 @@ test('shell lifecycle packages offline, pushes env-bound artifact, deploys it an
   fs.writeFileSync(path.join(root, '.cloudgrove/deployment-manifest.yml'), JSON.stringify({
     lambda: { artifact: { bucket: 'unused', path: 'lambda' } },
     appsync: { graphql: { artifact: { bucket: 'unused', path: 'graphql' } } },
-    stepfunctions: { artifact: { bucket: 'example.${env}', path: '${version}/workflows' }, workflows: {
+    sfn: { artifact: { bucket: 'example.${env}', path: '${version}/workflows' }, workflows: {
       example: { source: 'workflow.json', deployment_parameter: '/example/${env}/deployment' },
     } },
   }));
@@ -147,8 +147,13 @@ awseda_deploy_workflows
 awseda_load_manifest
 AWS_EDA_CHANGED_FILES=unrelated.js
 if awseda_workflows_changed; then exit 90; fi
-AWS_EDA_COMPONENTS=workflows
+AWS_EDA_COMPONENTS=sfn
 awseda_workflows_changed
+legacy_config=$(mktemp "$PROJECT_DIR/legacy.XXXXXX")
+jq '.stepfunctions = .sfn | del(.sfn)' "$AWS_EDA_CONFIG_FILE" > "$legacy_config"
+AWS_EDA_CONFIG_FILE=$legacy_config
+awseda_workflows_changed
+test "$(awseda_workflow_artifact_location)" = "s3://example.dev/revision/workflows/deployment.json"
 `;
   execFileSync('bash', ['-c', script], { env: { ...process.env, PROJECT_DIR: root, WORKFLOW_TEST_HELPER: helper,
     AWS_EDA_CHANGED_FILES: 'workflow.json', AWS_EDA_REVISION: 'revision', PATH: `${root}/bin:${process.env.PATH}` } });

@@ -312,10 +312,10 @@ function awseda_deploy_graphql() {
 # Workflow templates are application artifacts. SSM supplies infrastructure bindings at deploy time.
 function awseda_workflows_changed() {
   if [ -n "${AWS_EDA_WORKFLOW_ARTIFACT_DIR:-}" ]; then return 0; fi
-  if ! awseda_query -e '.stepfunctions.workflows | length > 0' >/dev/null; then return 1; fi
+  if ! awseda_query -e '(.sfn // .stepfunctions).workflows | length > 0' >/dev/null; then return 1; fi
   if [ -n "${AWS_EDA_COMPONENTS:-}" ]; then
     case ",${AWS_EDA_COMPONENTS}," in
-      *,all,*|*,stepfunctions,*|*,workflows,*) return 0 ;;
+      *,all,*|*,sfn,*|*,stepfunctions,*|*,workflows,*) return 0 ;;
       *) return 1 ;;
     esac
   fi
@@ -324,7 +324,7 @@ function awseda_workflows_changed() {
     if [ "${changed_path}" = "${AWS_EDA_CONFIG_FILE#${PROJECT_DIR}/}" ]; then return 0; fi
     while IFS= read -r source_path; do
       if [ "${changed_path}" = "${source_path}" ]; then return 0; fi
-    done < <(awseda_query -r '.stepfunctions.workflows[].source')
+    done < <(awseda_query -r '(.sfn // .stepfunctions).workflows[].source')
   done <<< "${AWS_EDA_CHANGED_FILES}"
   return 1
 }
@@ -336,16 +336,16 @@ function awseda_package_workflows() (
   helper_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   config_file=$(mktemp)
   trap 'rm -f "${config_file}"' EXIT
-  awseda_query '.stepfunctions' > "${config_file}"
+  awseda_query '.sfn // .stepfunctions' > "${config_file}"
   PROJECT_DIR="${PROJECT_DIR}" node "${helper_dir}/stepfunctions.js" package "${config_file}" "${PROJECT_DIR}/src/dist/stepfunctions/deployment.json"
 )
 
 function awseda_workflow_artifact_location() {
   local bucket prefix
-  bucket=$(awseda_render "$(awseda_query -r '.stepfunctions.artifact.bucket // empty')")
-  prefix=$(awseda_render "$(awseda_query -r '.stepfunctions.artifact.path // empty')")
+  bucket=$(awseda_render "$(awseda_query -r '(.sfn // .stepfunctions).artifact.bucket // empty')")
+  prefix=$(awseda_render "$(awseda_query -r '(.sfn // .stepfunctions).artifact.path // empty')")
   if [ -z "${bucket}" ] || [ -z "${prefix}" ]; then
-    echo 'stepfunctions.artifact.bucket and path are required' >&2
+    echo 'sfn.artifact.bucket and path are required' >&2
     return 1
   fi
   echo "s3://${bucket}/${prefix%/}/deployment.json"

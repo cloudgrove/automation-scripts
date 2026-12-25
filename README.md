@@ -141,7 +141,7 @@ Run local deployment tooling tests with `node --test test/*.test.js`; the same c
 Declare workflows alongside Lambda and AppSync in `.cloudgrove/deployment-manifest.yml`:
 
 ```yaml
-stepfunctions:
+sfn:
   artifact:
     bucket: example.${env}.artifacts
     path: example-backend/${version}/stepfunctions
@@ -150,6 +150,8 @@ stepfunctions:
       source: src/main/workflows/prospecting/prospecting.asl.json
       deployment_parameter: /example/${env}/workflows/prospecting/deployment
 ```
+
+The legacy `stepfunctions` key is accepted when `sfn` is absent.
 
 ASL sources must be valid JSON. Use string placeholders such as `"${function_arn}"` and `"${task_subnet_ids}"`; an exact placeholder is replaced with the binding's JSON value, preserving arrays and booleans. Embedded placeholders accept strings only. Missing bindings fail deployment; Step Functions JSONPath and intrinsic expressions are preserved.
 
@@ -169,6 +171,6 @@ Terraform should bootstrap new state machines with a failing `ApplicationNotDepl
 
 `package` writes environment-neutral templates to `src/dist/stepfunctions/deployment.json` without AWS access. `push` binds the artifact to `ENV` and uploads it to the revision-specific S3 prefix. `deploy` downloads that artifact after deploying Lambda and GraphQL prerequisites, resolves current SSM bindings, validates every selected definition with `aws stepfunctions validate-state-machine-definition`, and updates definitions with `aws stepfunctions update-state-machine`. It preserves roles/logging, skips semantically identical definitions, and verifies updates by read-back with bounded retries. Multiple workflows are prevalidated together, but AWS updates are not transactional; a later failure may leave earlier updates installed. Existing executions continue with their original definition.
 
-Workflow source or manifest changes select workflow deployment. Set `AWS_EDA_COMPONENTS=workflows` (or `stepfunctions`/`all`) to force it after infrastructure-only changes. Workflow selection currently deploys the manifest's complete workflow set. To replay an archived artifact, download `deployment.json` to a directory and set `AWS_EDA_WORKFLOW_ARTIFACT_DIR` for the standard deploy command; its environment must match `ENV`. Replay resolves current infrastructure bindings, so retain compatible Lambda/runtime versions. Removing a manifest entry does not delete its state machine.
+Workflow source or manifest changes select workflow deployment. Set `AWS_EDA_COMPONENTS=sfn` (also accepts `workflows`, `stepfunctions`, and `all`) to force it after infrastructure-only changes. Workflow selection currently deploys the manifest's complete workflow set. To replay an archived artifact, download `deployment.json` to a directory and set `AWS_EDA_WORKFLOW_ARTIFACT_DIR` for the standard deploy command; its environment must match `ENV`. Replay resolves current infrastructure bindings, so retain compatible Lambda/runtime versions. Removing a manifest entry does not delete its state machine.
 
 Deployment credentials need artifact-bucket read/write, `ssm:GetParameter` for declared deployment parameters, `states:DescribeStateMachine` and `states:UpdateStateMachine` for target machines, and `states:ValidateStateMachineDefinition` (resource `*`). AWS CLI must support that validation command. The existing Lambda/AppSync deployment permissions remain required by their respective stages.
