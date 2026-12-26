@@ -34,14 +34,17 @@ test('packages valid JSON templates without environment or AWS access', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-test-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.writeFileSync(path.join(root, 'workflow.json'), JSON.stringify(definition));
-  const input = { structure: 'json', medium: 'ssm', path: '/example/${env}/workflows/example/deployment/inputs' };
+  const input = { structure: 'json', store: 'ssm', path: '/example/${env}/workflows/example/deployment/inputs' };
   const artifact = WorkflowDeployment.package(root, { workflows: { example: { code: 'workflow.json', input } } });
   assert.equal(artifact.environment, undefined);
   assert.equal(artifact.workflows.example.deployment_parameter, input.path);
   assert.deepEqual(artifact.workflows.example.definition, definition);
   assert.throws(() => WorkflowDeployment.package(root, { workflows: { example: {} } }), /requires/);
-  for (const invalid of [{ ...input, structure: 'yaml' }, { ...input, medium: 's3' }, { ...input, path: '' }])
+  for (const invalid of [{ ...input, structure: 'yaml' }, { ...input, store: 's3' }, { ...input, path: '' }])
     assert.throws(() => WorkflowDeployment.package(root, { workflows: { example: { code: 'workflow.json', input: invalid } } }), /requires input/);
+  assert.deepEqual(WorkflowDeployment.package(root, {
+    workflows: { example: { code: 'workflow.json', input: { structure: 'json', medium: 'ssm', path: input.path } } },
+  }), artifact);
   assert.deepEqual(WorkflowDeployment.package(root, {
     workflows: { example: { source: 'workflow.json', deployment_parameter: input.path } },
   }), artifact);
@@ -117,7 +120,7 @@ test('shell lifecycle packages offline, pushes env-bound artifact, deploys it an
     lambda: { artifact: { bucket: 'unused', path: 'lambda' } },
     appsync: { graphql: { artifact: { bucket: 'unused', path: 'graphql' } } },
     sfn: { artifact: { bucket: 'example.${env}', path: '${version}/workflows' }, workflows: {
-      example: { code: 'workflow.json', input: { structure: 'json', medium: 'ssm', path: '/example/${env}/workflows/example/deployment/inputs' } },
+      example: { code: 'workflow.json', input: { structure: 'json', store: 'ssm', path: '/example/${env}/workflows/example/deployment/inputs' } },
     } },
   }));
   fs.writeFileSync(path.join(root, 'bin/aws'), `#!/usr/bin/env node
