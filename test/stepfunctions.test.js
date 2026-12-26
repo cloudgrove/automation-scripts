@@ -40,11 +40,14 @@ test('packages valid JSON templates without environment or AWS access', t => {
   assert.equal(artifact.workflows.example.deployment_parameter, input.path);
   assert.deepEqual(artifact.workflows.example.definition, definition);
   assert.throws(() => WorkflowDeployment.package(root, { workflows: { example: {} } }), /requires/);
-  for (const invalid of [{ ...input, format: 'yaml', structure: 'json' }, { ...input, store: 's3' }, { ...input, path: '' }])
+  for (const invalid of [
+    { ...input, format: 'yaml' },
+    { ...input, store: 's3' },
+    { ...input, path: '' },
+    { ...input, format: undefined, structure: 'json' },
+    { ...input, store: undefined, medium: 'ssm' },
+  ])
     assert.throws(() => WorkflowDeployment.package(root, { workflows: { example: { code: 'workflow.json', input: invalid } } }), /requires input/);
-  assert.deepEqual(WorkflowDeployment.package(root, {
-    workflows: { example: { code: 'workflow.json', input: { structure: 'json', medium: 'ssm', path: input.path } } },
-  }), artifact);
   assert.deepEqual(WorkflowDeployment.package(root, {
     workflows: { example: { source: 'workflow.json', deployment_parameter: input.path } },
   }), artifact);

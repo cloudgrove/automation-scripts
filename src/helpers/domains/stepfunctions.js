@@ -19,10 +19,8 @@ class WorkflowDeployment {
     const workflows = {};
     for (const [id, entry] of Object.entries(config.workflows || {})) {
       const { code = entry.source, input = { format: 'json', store: 'ssm', path: entry.deployment_parameter } } = entry;
-      const format = input?.format ?? input?.structure;
-      const store = input?.store ?? input?.medium;
       if (typeof code !== 'string' || !code.trim()) throw new Error(`Workflow ${id} requires code`);
-      if (format !== 'json' || store !== 'ssm' || typeof input.path !== 'string' || !input.path.trim())
+      if (input?.format !== 'json' || input.store !== 'ssm' || typeof input.path !== 'string' || !input.path.trim())
         throw new Error(`Workflow ${id} requires input with format json, store ssm and a path`);
       const filename = fs.realpathSync(path.resolve(root, code));
       if (!filename.startsWith(fs.realpathSync(root) + path.sep)) throw new Error(`Workflow source escapes project: ${id}`);
