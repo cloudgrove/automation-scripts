@@ -18,11 +18,14 @@ class WorkflowDeployment {
   static package(root, config) {
     const workflows = {};
     for (const [id, entry] of Object.entries(config.workflows || {})) {
-      if (!entry.source || !entry.deployment_parameter) throw new Error(`Workflow ${id} requires source and deployment_parameter`);
-      const filename = fs.realpathSync(path.resolve(root, entry.source));
+      const { code = entry.source, input = { structure: 'json', medium: 'ssm', path: entry.deployment_parameter } } = entry;
+      if (typeof code !== 'string' || !code.trim()) throw new Error(`Workflow ${id} requires code`);
+      if (input?.structure !== 'json' || input.medium !== 'ssm' || typeof input.path !== 'string' || !input.path.trim())
+        throw new Error(`Workflow ${id} requires input with structure json, medium ssm and a path`);
+      const filename = fs.realpathSync(path.resolve(root, code));
       if (!filename.startsWith(fs.realpathSync(root) + path.sep)) throw new Error(`Workflow source escapes project: ${id}`);
       workflows[id] = {
-        deployment_parameter: entry.deployment_parameter,
+        deployment_parameter: input.path,
         definition: JSON.parse(fs.readFileSync(filename, 'utf8')),
       };
     }

@@ -324,7 +324,7 @@ function awseda_workflows_changed() {
     if [ "${changed_path}" = "${AWS_EDA_CONFIG_FILE#${PROJECT_DIR}/}" ]; then return 0; fi
     while IFS= read -r source_path; do
       if [ "${changed_path}" = "${source_path}" ]; then return 0; fi
-    done < <(awseda_query -r '(.sfn // .stepfunctions).workflows[].source')
+    done < <(awseda_query -r '(.sfn // .stepfunctions).workflows[] | .code // .source // empty')
   done <<< "${AWS_EDA_CHANGED_FILES}"
   return 1
 }

@@ -144,14 +144,17 @@ Declare workflows alongside Lambda and AppSync in `.cloudgrove/deployment-manife
 sfn:
   artifact:
     bucket: example.${env}.artifacts
-    path: example-backend/${version}/stepfunctions
+    path: example-backend/${version}/sfn
   workflows:
     prospecting:
-      source: src/main/workflows/prospecting/prospecting.asl.json
-      deployment_parameter: /example/${env}/workflows/prospecting/deployment
+      code: src/main/workflows/prospecting.asl.json
+      input:
+        structure: json
+        medium: ssm
+        path: /example/${env}/workflows/prospecting/deployment/inputs
 ```
 
-The legacy `stepfunctions` key is accepted when `sfn` is absent.
+The legacy `stepfunctions` key is accepted when `sfn` is absent. Existing workflow entries using `source` and `deployment_parameter` also remain supported.
 
 ASL sources must be valid JSON. Use string placeholders such as `"${function_arn}"` and `"${task_subnet_ids}"`; an exact placeholder is replaced with the binding's JSON value, preserving arrays and booleans. Embedded placeholders accept strings only. Missing bindings fail deployment; Step Functions JSONPath and intrinsic expressions are preserved.
 

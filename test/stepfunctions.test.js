@@ -34,11 +34,17 @@ test('packages valid JSON templates without environment or AWS access', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-test-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.writeFileSync(path.join(root, 'workflow.json'), JSON.stringify(definition));
-  const artifact = WorkflowDeployment.package(root, { workflows: { example: { source: 'workflow.json', deployment_parameter: '/example/${env}/workflow' } } });
+  const input = { structure: 'json', medium: 'ssm', path: '/example/${env}/workflows/example/deployment/inputs' };
+  const artifact = WorkflowDeployment.package(root, { workflows: { example: { code: 'workflow.json', input } } });
   assert.equal(artifact.environment, undefined);
-  assert.equal(artifact.workflows.example.deployment_parameter, '/example/${env}/workflow');
+  assert.equal(artifact.workflows.example.deployment_parameter, input.path);
   assert.deepEqual(artifact.workflows.example.definition, definition);
   assert.throws(() => WorkflowDeployment.package(root, { workflows: { example: {} } }), /requires/);
+  for (const invalid of [{ ...input, structure: 'yaml' }, { ...input, medium: 's3' }, { ...input, path: '' }])
+    assert.throws(() => WorkflowDeployment.package(root, { workflows: { example: { code: 'workflow.json', input: invalid } } }), /requires input/);
+  assert.deepEqual(WorkflowDeployment.package(root, {
+    workflows: { example: { source: 'workflow.json', deployment_parameter: input.path } },
+  }), artifact);
 });
 
 test('substitution preserves arrays, escaping, and Step Functions intrinsic strings', () => {
@@ -111,7 +117,7 @@ test('shell lifecycle packages offline, pushes env-bound artifact, deploys it an
     lambda: { artifact: { bucket: 'unused', path: 'lambda' } },
     appsync: { graphql: { artifact: { bucket: 'unused', path: 'graphql' } } },
     sfn: { artifact: { bucket: 'example.${env}', path: '${version}/workflows' }, workflows: {
-      example: { source: 'workflow.json', deployment_parameter: '/example/${env}/deployment' },
+      example: { code: 'workflow.json', input: { structure: 'json', medium: 'ssm', path: '/example/${env}/workflows/example/deployment/inputs' } },
     } },
   }));
   fs.writeFileSync(path.join(root, 'bin/aws'), `#!/usr/bin/env node
@@ -159,8 +165,9 @@ test "$(awseda_workflow_artifact_location)" = "s3://example.dev/revision/workflo
     AWS_EDA_CHANGED_FILES: 'workflow.json', AWS_EDA_REVISION: 'revision', PATH: `${root}/bin:${process.env.PATH}` } });
   const stored = JSON.parse(fs.readFileSync(path.join(root, 'stored.json'), 'utf8'));
   assert.equal(stored.environment, 'dev');
-  assert.equal(stored.workflows.example.deployment_parameter, '/example/dev/deployment');
+  assert.equal(stored.workflows.example.deployment_parameter, '/example/dev/workflows/example/deployment/inputs');
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'installed.json'), 'utf8')), definition);
   const calls = fs.readFileSync(path.join(root, 'calls.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
   assert(calls.some(call => call.includes('s3://example.dev/revision/workflows/deployment.json')));
+  assert(calls.some(call => call[1] === 'get-parameter' && call.includes('/example/dev/workflows/example/deployment/inputs')));
 });
