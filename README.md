@@ -149,7 +149,7 @@ sfn:
     prospecting:
       code: src/main/workflows/prospecting.asl.json
       input:
-        structure: json
+        format: json
         store: ssm
         path: /example/${env}/workflows/prospecting/deployment/inputs
 ```
