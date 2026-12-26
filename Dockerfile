@@ -5,7 +5,7 @@ ENV PROJECT_DIR=$DOCKER_PROJECT_DIR
 ENV ARTIFACT_SUBDIR=$DOCKER_ARTIFACT_SUBDIR
 
 FROM base AS builder
-RUN apk add --update bash docker git findutils make openrc tree
+RUN apk add --update bash docker git findutils make nodejs openrc tree
 WORKDIR $PROJECT_DIR
 COPY . ./
 RUN make test package

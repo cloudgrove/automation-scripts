@@ -2,13 +2,17 @@
 # Loads the project environment variables to be used by the invoking script.
 #
 function load_project_variables() {
-  cd $(dirname $0)
-  cd $(git rev-parse --show-toplevel)/..
-  PROJECT_DIR=$(git rev-parse --show-toplevel)
+  if [ -z "${PROJECT_DIR:-}" ]; then
+    PROJECT_DIR=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+    case "${PROJECT_DIR}" in
+      */scripts/downloads/*) PROJECT_DIR=${PROJECT_DIR%%/scripts/downloads/*} ;;
+    esac
+  fi
+  cd "${PROJECT_DIR}"
   PROJECT_ENV_FILE=${PROJECT_DIR}/project.env
   REPO_BRANCH=$(git rev-parse --abbrev-ref HEAD)
   REPO_NAME=$(basename $(git remote get-url origin) .git)
-  eval "$(cat $PROJECT_ENV_FILE)"
+  source "${PROJECT_ENV_FILE}"
   DOCKER_IMAGE="${DOCKER_IMAGE_PREFIX}${REPO_NAME}"
   echo " - Done loading project variables"
 }

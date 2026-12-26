@@ -11,6 +11,9 @@ jobs:
     steps:
       - checkout
       - run:
+          name: Verify application deployment tooling
+          command: node --test test/*.test.js
+      - run:
           name: Prepare the build setup
           command: make prepare
       - run:
